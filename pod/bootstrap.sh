@@ -71,7 +71,7 @@ if ! has_mounted_volume && [[ "${DRIVE_CACHE:-1}" == "1" ]]; then
   bash pod/drive_cache.sh pull 2>&1 | tee -a "${LOG}" || true
 fi
 echo "[INFO] Cài đặt, log đầy đủ: ${LOG}"
-AUTO_RUN="${AUTO_RUN:-0}" bash setup.sh 2>&1 | tee "${LOG}"
+AUTO_RUN="${AUTO_RUN:-0}" bash setup.sh 2>&1 | tee -a "${LOG}"
 
 if has_mounted_volume && [[ "${USE_VOLUME_CACHE:-auto}" != "0" ]]; then
   PROJECTS_HINT="${WORKSPACE_ROOT}/video_studio_projects/<ten>/chapters/"
