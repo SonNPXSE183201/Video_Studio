@@ -308,7 +308,7 @@ upload:
   chapters_folder: ""           # tùy chọn: thư mục chương đầu vào trên Drive (vd: "input_chapters" hoặc "gdrive:...")
   chapters_folder_id: ""        # tùy chọn: Drive folder ID chứa file chương .txt đầu vào
   transfers: 8                  # số luồng rclone copy song song khi sync state/chapters
-  upload_chapters: false        # true: upload cả video từng chương (chế độ pilot luôn upload)
+  upload_chapters: true         # upload video từng chương ngay khi xong (chế độ pilot luôn upload)
   upload_storyboards: true      # upload storyboard + báo cáo để duyệt từ xa
   delete_local_episode: true    # xóa video tập trên pod sau khi upload thành công
   cleanup_after_upload: true    # tập đã lên Drive: các chương của tập được đánh dấu .done, xóa ảnh/clip/audio/video
