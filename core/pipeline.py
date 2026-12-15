@@ -500,7 +500,7 @@ class Studio:
                 chunks = script_chunks
                 script_fp = file_fingerprint(script_path)
                 direct_fp = fingerprint(
-                    "external_director_v1",
+                    f"external_director_v{validation.data.get('schema_version', 1)}",
                     script_fp,
                     director.fingerprint("\n".join(paragraphs)),
                     [c["display"] for c in chunks],

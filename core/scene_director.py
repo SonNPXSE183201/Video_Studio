@@ -1331,9 +1331,10 @@ class SceneDirector:
         prop_refs: List[Tuple[str, str]] = []
         if self.props:
             text_norm = self.chars._normalise(item.get("text", ""))
+            explicit_prop_ids = set(str(pid).strip() for pid in (meta.get("prop_ids") or []) if str(pid).strip())
             for prop_id, prop in self.props.props.items():
                 names = [prop.get("name", ""), *prop.get("aliases", [])]
-                if any(self.chars._normalise(name) in text_norm for name in names if name):
+                if prop_id in explicit_prop_ids or any(self.chars._normalise(name) in text_norm for name in names if name):
                     pref = self.props.get_reference_image(prop_id)
                     if pref:
                         prop_refs.append((pref, str(prop.get("name") or prop_id)))
@@ -1536,25 +1537,11 @@ class SceneDirector:
                 if angle_phrase.casefold() not in framing.casefold():
                     parts.append(angle_phrase)
             parts.append(self._population_phrase(meta.get("population_mode", "none"), ids))
-            subject = meta.get("subject_en") or "a cinematic moment from the story"
-            parts.append(subject)
-            for key in ("positions_en", "eyeline_en", "action_en", "expression_en"):
-                value = meta.get(key)
-                if value and value.casefold() not in subject.casefold():
-                    parts.append(value)
-            if meta.get("props_state_en"):
-                parts.append(f"props state: {meta['props_state_en']}")
-            if meta.get("props_en"):
-                parts.append(f"clearly visible: {meta['props_en']}")
-                if self.props:
-                    text_norm = self.chars._normalise(scene.get("text", ""))
-                    for prop in self.props.props.values():
-                        names = [prop.get("name", ""), *prop.get("aliases", [])]
-                        if any(self.chars._normalise(name) in text_norm for name in names if name) and prop.get("visual_en"):
-                            parts.append(str(prop["visual_en"]))
 
+            # Chuẩn bị nhân vật (ngoại hình + trang phục)
             positions = ["on the left", "on the right"] if len(ids) == 2 else [""]
             meta_outfits = dict(meta.get("outfits") or {})
+            char_parts: List[str] = []
             for index, char_id in enumerate(ids):
                 # Lấy ngoại hình (gồm masculine cues nếu nam) + trang phục rõ ràng cho MỖI nhân vật xuất hiện.
                 base_identity = self.chars.get_character_prompt(char_id, chapter, include_outfit=False)
@@ -1568,19 +1555,81 @@ class SceneDirector:
                 if outfit:
                     desc_bits.append(outfit if outfit.casefold().startswith("wearing ") else f"wearing {outfit}")
                 if desc_bits:
-                    parts.append(f"{prefix}: {', '.join(desc_bits)}")
+                    char_parts.append(f"{prefix}: {', '.join(desc_bits)}")
             meta["outfits"] = meta_outfits
+
+            # Chuẩn bị đạo cụ + mô tả Bible của đạo cụ
+            prop_parts: List[str] = []
+            if meta.get("props_state_en"):
+                prop_parts.append(f"props state: {meta['props_state_en']}")
+            if meta.get("props_en"):
+                prop_parts.append(f"clearly visible: {meta['props_en']}")
+            if self.props and (meta.get("props_en") or meta.get("prop_ids")):
+                text_norm = self.chars._normalise(scene.get("text", ""))
+                explicit_prop_ids = set(str(pid).strip() for pid in (meta.get("prop_ids") or []) if str(pid).strip())
+                seen_prop_vis = set()
+                for prop_id, prop in self.props.props.items():
+                    names = [prop.get("name", ""), *prop.get("aliases", [])]
+                    matched = prop_id in explicit_prop_ids or any(
+                        self.chars._normalise(name) in text_norm for name in names if name
+                    )
+                    vis = str(prop.get("visual_en") or "").strip()
+                    if matched and vis and vis.casefold() not in seen_prop_vis:
+                        seen_prop_vis.add(vis.casefold())
+                        prop_parts.append(vis)
 
             location = self.locs.description(meta.get("location_id")) or meta.get("location_en", "")
             location_state = str(meta.get("location_state_en") or "").strip() or self.locs.state_at(meta.get("location_id"), chapter)
-            if location:
-                parts.append(f"setting: {location}")
-            if location_state:
-                parts.append(f"current location state: {location_state}")
-            light = f"{meta.get('time_of_day', 'day')} lighting"
-            if meta.get("mood_en"):
-                light += f", {meta['mood_en']}"
-            parts.append(light)
+
+            is_v2_slim = (meta.get("schema_version") == 2) and not override.get("subject_en")
+            if is_v2_slim:
+                # Schema v2: ghép prompt đầy đủ từ các trường cấu trúc + visual_en ngắn (giữ nguyên thông tin như v1).
+                visual_en = str(meta.get("visual_en") or meta.get("subject_en") or "").strip()
+                subject = visual_en
+                parts.extend(char_parts)
+                for key in ("positions_en", "eyeline_en"):
+                    value = str(meta.get(key) or "").strip()
+                    if value:
+                        parts.append(value)
+                action_val = str(meta.get("action_en") or "").strip()
+                if not action_val:
+                    a_start = str(meta.get("action_start_en") or "").strip()
+                    a_end = str(meta.get("action_end_en") or "").strip()
+                    action_val = f"{a_start} -> {a_end}".strip(" ->")
+                if action_val:
+                    parts.append(action_val)
+                expr_val = str(meta.get("expression_en") or "").strip()
+                if expr_val:
+                    parts.append(expr_val)
+                parts.extend(prop_parts)
+                if location:
+                    parts.append(f"setting: {location}")
+                if location_state:
+                    parts.append(f"current location state: {location_state}")
+                if visual_en:
+                    parts.append(visual_en)
+                light = f"{meta.get('time_of_day', 'day')} lighting"
+                mood_val = str(meta.get("mood_en") or "").strip()
+                if mood_val and mood_val.casefold() != location_state.casefold():
+                    light += f", {mood_val}"
+                parts.append(light)
+            else:
+                subject = meta.get("subject_en") or "a cinematic moment from the story"
+                parts.append(subject)
+                for key in ("positions_en", "eyeline_en", "action_en", "expression_en"):
+                    value = meta.get(key)
+                    if value and value.casefold() not in subject.casefold():
+                        parts.append(value)
+                parts.extend(prop_parts)
+                parts.extend(char_parts)
+                if location:
+                    parts.append(f"setting: {location}")
+                if location_state:
+                    parts.append(f"current location state: {location_state}")
+                light = f"{meta.get('time_of_day', 'day')} lighting"
+                if meta.get("mood_en"):
+                    light += f", {meta['mood_en']}"
+                parts.append(light)
             parts.extend(self._guards(scene.get("text", ""), meta.get("population_mode", "none")))
             parts.append(self.series.get("era_en") or self.style.get("world_en", ""))
             if override.get("extra_en"):

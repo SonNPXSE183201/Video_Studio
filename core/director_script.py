@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+import unicodedata
 
 from core.character_registry import CharacterRegistry
 from core.location_registry import LocationRegistry
@@ -20,10 +21,16 @@ from core.text_processor import (
     end_pause_kind,
     split_sentences,
 )
-from core.utils import format_duration, read_json
+from core.utils import format_duration, read_json, write_json
 from core.vi_normalizer import normalize_for_tts
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+V2_MAX_VISUAL_WORDS = 35
+V2_MAX_MOTION_WORDS = 25
+V2_MAX_CONTINUITY_WORDS = 15
+DEFAULT_MAX_MAIN_CHARS = 8
+CHARS_PER_TOKEN = 3.5
 
 VALID_KINDS = ("narration", "dialogue", "inner_thought", "system_voice", "action")
 VALID_POPULATION_MODES = ("none", "single", "pair")
@@ -101,6 +108,32 @@ def _snippet(text: str, start: int = 0, length: int = 64) -> str:
     if start + length < len(text):
         s += "…"
     return s
+
+
+def normalize_no_diacritics(text: str) -> str:
+    """Chuẩn hóa chữ tiếng Việt không dấu (đ -> d, bỏ dấu thanh/mũ, chữ thường, gọn khoảng trắng)."""
+    raw = str(text or "").replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFKD", raw)
+    stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
+    norm = unicodedata.normalize("NFKC", stripped).casefold().strip()
+    return re.sub(r"\s+", " ", norm)
+
+
+def _word_count(text: str) -> int:
+    return len(re.findall(r"\S+", str(text or "").strip()))
+
+
+def estimate_tokens(chars: int) -> int:
+    """Ước lượng số token xấp xỉ theo công thức chars / 3.5."""
+    return int(round(max(0, int(chars)) / CHARS_PER_TOKEN))
+
+
+def _shorten_text(text: str, max_chars: int = 240) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars - 1].rsplit(" ", 1)[0].rstrip(",; ")
+    return (cut or s[: max_chars - 1]) + "…"
 
 
 def _match_contiguous_spans(
@@ -206,16 +239,17 @@ def _parse_props_en(
     props_registry: Optional[PropRegistry],
     shot_label: str,
     errors: List[str],
-) -> Tuple[str, str]:
-    """Chuẩn hóa `props_en` (chuỗi hoặc danh sách object/chuỗi) thành `(props_en, props_state_en)`."""
+) -> Tuple[str, str, List[str]]:
+    """Chuẩn hóa `props_en` (chuỗi hoặc danh sách object/chuỗi) thành `(props_en, props_state_en, prop_ids)`."""
     if raw_props is None:
-        return "", ""
+        return "", "", []
     if isinstance(raw_props, str):
         cleaned = raw_props.strip()
-        return cleaned, ""
+        return cleaned, "", []
     if isinstance(raw_props, list):
         names: List[str] = []
         states: List[str] = []
+        prop_ids: List[str] = []
         for idx, item in enumerate(raw_props, start=1):
             if isinstance(item, str):
                 text = item.strip()
@@ -228,6 +262,8 @@ def _parse_props_en(
                         errors.append(
                             f"{shot_label}: props_en[{idx}] tham chiếu prop_id '{prop_id}' không tồn tại trong Prop Bible."
                         )
+                    elif prop_id not in prop_ids:
+                        prop_ids.append(prop_id)
                 name_en = str(item.get("name_en") or item.get("name") or "").strip()
                 if not name_en and prop_id and props_registry is not None:
                     prop_rec = props_registry.props.get(prop_id) or {}
@@ -242,9 +278,9 @@ def _parse_props_en(
                     states.append(f"{name_en}: {state_en}" if name_en else state_en)
             else:
                 errors.append(f"{shot_label}: props_en[{idx}] phải là chuỗi hoặc object.")
-        return ", ".join(names), "; ".join(states)
+        return ", ".join(names), "; ".join(states), prop_ids
     errors.append(f"{shot_label}: trường 'props_en' phải là chuỗi hoặc danh sách.")
-    return "", ""
+    return "", "", []
 
 
 # ------------------------------------------------------------------ validator
@@ -256,7 +292,7 @@ def validate_director_script(
     locs: LocationRegistry,
     props: Optional[PropRegistry] = None,
 ) -> DirectorScriptResult:
-    """Kiểm tra toàn diện kịch bản đạo diễn ngoài v1 đối chiếu với Story Bible và văn bản chương."""
+    """Kiểm tra toàn diện kịch bản đạo diễn ngoài (Schema v1 hoặc v2) đối chiếu với Story Bible và văn bản chương."""
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -268,8 +304,11 @@ def validate_director_script(
 
     # 1. Kiểm tra cấp chương
     version = data.get("schema_version")
-    if version != SCHEMA_VERSION or isinstance(version, bool):
-        errors.append(f"Trường 'schema_version' phải bằng {SCHEMA_VERSION} (nhận được: {version!r}).")
+    if isinstance(version, bool) or version not in SUPPORTED_SCHEMA_VERSIONS:
+        errors.append(
+            f"Trường 'schema_version' phải thuộc {list(SUPPORTED_SCHEMA_VERSIONS)} (nhận được: {version!r})."
+        )
+    is_v2 = version == 2
 
     ch_num = data.get("chapter")
     if not isinstance(ch_num, int) or isinstance(ch_num, bool) or ch_num < 1:
@@ -369,6 +408,12 @@ def validate_director_script(
     est_seconds = 0.0
     target_ch = ch_num if isinstance(ch_num, int) and not isinstance(ch_num, bool) else (chapter or 1)
 
+    # Trạng thái kế thừa cho Schema v2 (scene defaults -> shot overrides)
+    running_loc_id = ""
+    running_loc_state = ""
+    running_time_of_day: Optional[str] = None
+    running_outfits: Dict[str, str] = dict(resolved_chapter_outfits)
+
     for s_idx, scene in enumerate(scenes, start=1):
         s_label = f"Cảnh {s_idx}"
         if not isinstance(scene, dict):
@@ -384,6 +429,43 @@ def validate_director_script(
         if sc_loc is not None and sc_loc != "":
             if not isinstance(sc_loc, str) or sc_loc.strip() not in locs.locations:
                 errors.append(f"{s_label}: location_id '{sc_loc}' không tồn tại trong Location Bible.")
+            else:
+                running_loc_id = sc_loc.strip()
+                used_locs.add(running_loc_id)
+                if location_ids and running_loc_id not in location_ids:
+                    warnings.append(
+                        f"{s_label}: địa điểm '{running_loc_id}' chưa được khai báo trong 'location_ids' ở cấp chương."
+                    )
+
+        sc_loc_state = scene.get("location_state_en")
+        if sc_loc_state is not None:
+            if not isinstance(sc_loc_state, str):
+                errors.append(f"{s_label}: trường 'location_state_en' phải là chuỗi.")
+            elif sc_loc_state.strip():
+                running_loc_state = sc_loc_state.strip()
+
+        sc_tod = scene.get("time_of_day")
+        if sc_tod is not None and sc_tod != "":
+            if not isinstance(sc_tod, str) or sc_tod.strip().lower() not in VALID_TIMES:
+                errors.append(
+                    f"{s_label}: 'time_of_day' không hợp lệ ({sc_tod!r}). Phải là một trong: {', '.join(VALID_TIMES)}."
+                )
+            else:
+                running_time_of_day = sc_tod.strip().lower()
+
+        sc_outfits = scene.get("outfits_en")
+        if sc_outfits is not None:
+            if not isinstance(sc_outfits, dict):
+                errors.append(f"{s_label}: trường 'outfits_en' phải là JSON object.")
+            else:
+                for cid, ov in sc_outfits.items():
+                    if cid not in chars.characters:
+                        errors.append(f"{s_label}: khóa '{cid}' trong 'outfits_en' không tồn tại trong Character Bible.")
+                        continue
+                    if not isinstance(ov, str) or not ov.strip():
+                        errors.append(f"{s_label}: trang phục của '{cid}' trong 'outfits_en' không được rỗng.")
+                        continue
+                    running_outfits[cid] = resolve_outfit_value(chars, cid, ov, target_ch)
 
         sc_text = scene.get("text")
         if not isinstance(sc_text, str) or not sc_text.strip():
@@ -468,6 +550,8 @@ def validate_director_script(
 
             # population_mode
             pop = shot.get("population_mode")
+            if is_v2 and pop is None and isinstance(raw_vis, list) and len(raw_vis) <= 2:
+                pop = {0: "none", 1: "single", 2: "pair"}[len(raw_vis)]
             if not isinstance(pop, str) or pop not in VALID_POPULATION_MODES:
                 errors.append(
                     f"{sh_label}: 'population_mode' không hợp lệ ({pop!r}). Phải là: none | single | pair."
@@ -483,6 +567,8 @@ def validate_director_script(
 
             # lipsync
             lipsync = shot.get("lipsync")
+            if is_v2 and lipsync is None:
+                lipsync = False
             if not isinstance(lipsync, bool):
                 errors.append(f"{sh_label}: trường 'lipsync' phải là boolean (true/false).")
                 lipsync = False
@@ -534,24 +620,36 @@ def validate_director_script(
                 if speaker_id == "system":
                     errors.append(f"{sh_label}: shot '{kind}' không nên đặt speaker_id='system' (hãy dùng 'narrator').")
 
-            # outfits_en
+            # outfits_en (v1: bắt buộc trên mỗi shot; v2: kế thừa từ scene/outfit_by_character/shot trước)
             raw_outfits = shot.get("outfits_en")
-            if not isinstance(raw_outfits, dict):
+            if is_v2 and raw_outfits is None:
+                raw_outfits_dict: Dict[str, Any] = {}
+            elif not isinstance(raw_outfits, dict):
                 errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường 'outfits_en' (phải là JSON object).")
+                raw_outfits_dict = {}
             else:
-                for cid, ov in raw_outfits.items():
+                raw_outfits_dict = raw_outfits
+                for cid, ov in raw_outfits_dict.items():
                     if cid not in chars.characters:
                         errors.append(f"{sh_label}: khóa '{cid}' trong 'outfits_en' không tồn tại trong Character Bible.")
                         continue
                     if not isinstance(ov, str) or not ov.strip():
                         errors.append(f"{sh_label}: trang phục của '{cid}' trong 'outfits_en' không được rỗng.")
-                for cid in visible:
-                    if cid not in raw_outfits or not str(raw_outfits.get(cid) or "").strip():
+                        continue
+                    resolved_ov = resolve_outfit_value(chars, cid, ov, target_ch)
+                    if is_v2:
+                        running_outfits[cid] = resolved_ov
+                        if bool(shot.get("outfit_changed")) or bool(OUTFIT_CHANGE_RE.search(str(sh_text or ""))):
+                            resolved_chapter_outfits[cid] = resolved_ov
+
+            for cid in visible:
+                if not is_v2:
+                    if isinstance(raw_outfits, dict) and (cid not in raw_outfits_dict or not str(raw_outfits_dict.get(cid) or "").strip()):
                         errors.append(
                             f"{sh_label}: nhân vật hiển thị '{cid}' bị thiếu mô tả trang phục trong 'outfits_en'."
                         )
-                    else:
-                        shot_outfit = resolve_outfit_value(chars, cid, raw_outfits[cid], target_ch)
+                    elif isinstance(raw_outfits, dict):
+                        shot_outfit = resolve_outfit_value(chars, cid, raw_outfits_dict[cid], target_ch)
                         chap_outfit = resolved_chapter_outfits.get(cid) or chars.get_outfit(cid, target_ch)
                         if (
                             chap_outfit
@@ -563,39 +661,89 @@ def validate_director_script(
                                 f"{sh_label}: trang phục của '{cid}' khác với 'outfit_by_character'/Bible "
                                 "nhưng văn bản không nêu đổi đồ và chưa đánh dấu 'outfit_changed: true'."
                             )
+                else:
+                    eff_outfit = (
+                        resolve_outfit_value(chars, cid, raw_outfits_dict[cid], target_ch)
+                        if cid in raw_outfits_dict and isinstance(raw_outfits_dict.get(cid), str) and raw_outfits_dict[cid].strip()
+                        else (running_outfits.get(cid) or resolved_chapter_outfits.get(cid) or chars.get_outfit(cid, target_ch))
+                    )
+                    if not eff_outfit:
+                        errors.append(
+                            f"{sh_label}: nhân vật hiển thị '{cid}' bị thiếu mô tả trang phục (không có trong shot/scene 'outfits_en', 'outfit_by_character' hay Bible)."
+                        )
+                    elif cid in raw_outfits_dict and isinstance(raw_outfits_dict.get(cid), str) and raw_outfits_dict[cid].strip():
+                        chap_outfit = resolved_chapter_outfits.get(cid) or chars.get_outfit(cid, target_ch)
+                        if (
+                            chap_outfit
+                            and eff_outfit.casefold() != chap_outfit.casefold()
+                            and not bool(shot.get("outfit_changed"))
+                            and not bool(OUTFIT_CHANGE_RE.search(str(sh_text or "")))
+                        ):
+                            warnings.append(
+                                f"{sh_label}: trang phục của '{cid}' khác với 'outfit_by_character'/Bible "
+                                "nhưng văn bản không nêu đổi đồ và chưa đánh dấu 'outfit_changed: true'."
+                            )
 
-            # positions_en, eyeline_en, expression_en
+            # positions_en, eyeline_en, expression_en (v2 cho phép bỏ trống khi không đổi / population_mode='none')
             for key in ("positions_en", "eyeline_en", "expression_en"):
+                if is_v2 and key not in shot:
+                    continue
                 if key not in shot or not isinstance(shot.get(key), str):
                     errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường '{key}' (phải là chuỗi).")
 
-            # props_en
+            # props_en (v2 cho phép bỏ qua nếu shot không có đạo cụ)
             if "props_en" not in shot:
-                errors.append(f"{sh_label}: thiếu trường 'props_en' (dùng '' hoặc [] nếu không có đạo cụ).")
+                if not is_v2:
+                    errors.append(f"{sh_label}: thiếu trường 'props_en' (dùng '' hoặc [] nếu không có đạo cụ).")
             else:
                 _parse_props_en(shot.get("props_en"), props, sh_label, errors)
 
-            # location_id & location_state_en
-            loc_id = shot.get("location_id")
-            if not isinstance(loc_id, str) or not loc_id.strip():
-                errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'location_id'.")
+            # location_id, location_state_en & time_of_day (v2 kế thừa từ scene / shot trước)
+            raw_loc_id = shot.get("location_id")
+            if is_v2 and (raw_loc_id is None or raw_loc_id == ""):
+                eff_loc_id = running_loc_id
+                if not eff_loc_id:
+                    errors.append(f"{sh_label}: thiếu 'location_id' (và không kế thừa được từ cảnh/shot trước).")
+                else:
+                    used_locs.add(eff_loc_id)
             else:
-                loc_id_s = loc_id.strip()
-                if loc_id_s not in locs.locations:
+                if not isinstance(raw_loc_id, str) or not raw_loc_id.strip():
+                    errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'location_id'.")
+                else:
+                    loc_id_s = raw_loc_id.strip()
+                    if loc_id_s not in locs.locations:
+                        errors.append(
+                            f"{sh_label}: location_id '{loc_id_s}' không tồn tại trong Location Bible "
+                            f"(các ID hiện có: {', '.join(sorted(locs.locations)) or '(trống)'})."
+                        )
+                    else:
+                        running_loc_id = loc_id_s
+                        used_locs.add(loc_id_s)
+                        if location_ids and loc_id_s not in location_ids:
+                            warnings.append(
+                                f"{sh_label}: địa điểm '{loc_id_s}' chưa được khai báo trong 'location_ids' ở cấp chương."
+                            )
+
+            raw_loc_state = shot.get("location_state_en")
+            if is_v2 and (raw_loc_state is None or raw_loc_state == ""):
+                if not running_loc_state:
                     errors.append(
-                        f"{sh_label}: location_id '{loc_id_s}' không tồn tại trong Location Bible "
-                        f"(các ID hiện có: {', '.join(sorted(locs.locations)) or '(trống)'})."
+                        f"{sh_label}: thiếu 'location_state_en' (và không kế thừa được từ cảnh/shot trước)."
+                    )
+            else:
+                if not isinstance(raw_loc_state, str) or not raw_loc_state.strip():
+                    errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'location_state_en' (thời điểm, thời tiết, ánh sáng).")
+                else:
+                    running_loc_state = raw_loc_state.strip()
+
+            raw_tod = shot.get("time_of_day")
+            if raw_tod is not None and raw_tod != "":
+                if not isinstance(raw_tod, str) or raw_tod.strip().lower() not in VALID_TIMES:
+                    errors.append(
+                        f"{sh_label}: 'time_of_day' không hợp lệ ({raw_tod!r}). Phải là một trong: {', '.join(VALID_TIMES)}."
                     )
                 else:
-                    used_locs.add(loc_id_s)
-                    if location_ids and loc_id_s not in location_ids:
-                        warnings.append(
-                            f"{sh_label}: địa điểm '{loc_id_s}' chưa được khai báo trong 'location_ids' ở cấp chương."
-                        )
-
-            loc_state = shot.get("location_state_en")
-            if not isinstance(loc_state, str) or not loc_state.strip():
-                errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'location_state_en' (thời điểm, thời tiết, ánh sáng).")
+                    running_time_of_day = raw_tod.strip().lower()
 
             # shot_type
             shot_type = shot.get("shot_type")
@@ -608,31 +756,65 @@ def validate_director_script(
                 flat_shots_for_framing.append((sh_label, shot_type))
 
             # Cảnh có nhân vật cần positions/eyeline/expression rõ ràng
-            if pop == "pair" and isinstance(shot.get("positions_en"), str) and not shot["positions_en"].strip():
+            pos_val = shot.get("positions_en") if isinstance(shot.get("positions_en"), str) else ""
+            eye_val = shot.get("eyeline_en") if isinstance(shot.get("eyeline_en"), str) else ""
+            expr_val = shot.get("expression_en") if isinstance(shot.get("expression_en"), str) else ""
+            if pop == "pair" and not pos_val.strip():
                 errors.append(f"{sh_label}: cảnh 2 người ('pair') bắt buộc ghi rõ vị trí trái/phải trong 'positions_en'.")
             elif pop == "single" and shot_type != "insert":
-                if isinstance(shot.get("positions_en"), str) and not shot["positions_en"].strip():
+                if not pos_val.strip():
                     warnings.append(f"{sh_label}: nên điền 'positions_en' cho nhân vật trong khung hình.")
-                if isinstance(shot.get("eyeline_en"), str) and not shot["eyeline_en"].strip():
+                if not eye_val.strip():
                     warnings.append(f"{sh_label}: nên điền 'eyeline_en' (hướng nhìn) cho nhân vật.")
-                if isinstance(shot.get("expression_en"), str) and not shot["expression_en"].strip():
+                if not expr_val.strip():
                     warnings.append(f"{sh_label}: nên điền 'expression_en' (biểu cảm khuôn mặt) cho nhân vật.")
 
             # Các trường tiếng Anh bắt buộc không rỗng
-            for req_key in (
-                "camera_motion_en",
-                "action_start_en",
-                "action_end_en",
-                "image_prompt_en",
-                "motion_prompt_en",
-            ):
+            req_keys = (
+                ("camera_motion_en", "action_start_en", "action_end_en", "motion_prompt_en")
+                if is_v2
+                else ("camera_motion_en", "action_start_en", "action_end_en", "image_prompt_en", "motion_prompt_en")
+            )
+            for req_key in req_keys:
                 val = shot.get(req_key)
                 if not isinstance(val, str) or not val.strip():
                     errors.append(f"{sh_label}: thiếu hoặc rỗng trường '{req_key}'.")
 
+            if is_v2:
+                has_vis = "visual_en" in shot
+                has_img = "image_prompt_en" in shot
+                if not has_vis and not has_img:
+                    errors.append(f"{sh_label}: Schema v2 yêu cầu trường 'visual_en' (ngắn <= {V2_MAX_VISUAL_WORDS} từ) hoặc 'image_prompt_en'.")
+                else:
+                    if has_vis:
+                        vis_val = shot.get("visual_en")
+                        if not isinstance(vis_val, str):
+                            errors.append(f"{sh_label}: trường 'visual_en' phải là chuỗi.")
+                        elif _word_count(vis_val) > V2_MAX_VISUAL_WORDS:
+                            warnings.append(
+                                f"{sh_label}: 'visual_en' dài {_word_count(vis_val)} từ (khuyến nghị <= {V2_MAX_VISUAL_WORDS} từ để tiết kiệm token)."
+                            )
+                    if has_img and shot.get("image_prompt_en") is not None and not isinstance(shot.get("image_prompt_en"), str):
+                        errors.append(f"{sh_label}: trường 'image_prompt_en' phải là chuỗi.")
+                mp_val = shot.get("motion_prompt_en")
+                if isinstance(mp_val, str) and _word_count(mp_val) > V2_MAX_MOTION_WORDS:
+                    warnings.append(
+                        f"{sh_label}: 'motion_prompt_en' dài {_word_count(mp_val)} từ (khuyến nghị <= {V2_MAX_MOTION_WORDS} từ trong Schema v2)."
+                    )
+
             # continuity_note
-            if "continuity_note" not in shot or not isinstance(shot.get("continuity_note"), str):
-                errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường 'continuity_note' (phải là chuỗi).")
+            if is_v2:
+                if "continuity_note" in shot:
+                    cn_val = shot.get("continuity_note")
+                    if not isinstance(cn_val, str):
+                        errors.append(f"{sh_label}: sai kiểu trường 'continuity_note' (phải là chuỗi).")
+                    elif _word_count(cn_val) > V2_MAX_CONTINUITY_WORDS:
+                        warnings.append(
+                            f"{sh_label}: 'continuity_note' dài {_word_count(cn_val)} từ (khuyến nghị <= {V2_MAX_CONTINUITY_WORDS} từ)."
+                        )
+            else:
+                if "continuity_note" not in shot or not isinstance(shot.get("continuity_note"), str):
+                    errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường 'continuity_note' (phải là chuỗi).")
 
             # motion (tùy chọn)
             motion_val = shot.get("motion")
@@ -668,6 +850,7 @@ def validate_director_script(
             )
 
     stats = {
+        "schema_version": version if version in SUPPORTED_SCHEMA_VERSIONS else None,
         "chapter": ch_num,
         "title": title if isinstance(title, str) else "",
         "scenes": len(scenes),
@@ -846,12 +1029,15 @@ def convert_director_script(
     tts_cfg: Optional[Dict[str, Any]] = None,
     glossary: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Chuyển kịch bản đạo diễn ngoài đã hợp lệ sang `(directed_scenes, tts_chunks)` chuẩn pipeline."""
+    """Chuyển kịch bản đạo diễn ngoài (Schema v1/v2) đã hợp lệ sang `(directed_scenes, tts_chunks)` chuẩn pipeline."""
     tts_cfg = tts_cfg or {}
     max_chars = int(tts_cfg.get("max_chars", 160))
     merge_sentences = bool(tts_cfg.get("merge_sentences", True))
     pause_table = dict(DEFAULT_PAUSES)
     pause_table.update(tts_cfg.get("pauses_ms") or {})
+
+    version = int(data.get("schema_version") or 1)
+    is_v2 = version == 2
 
     raw_obc = data.get("outfit_by_character") or {}
     chapter_outfits = {
@@ -868,10 +1054,31 @@ def convert_director_script(
     global_shot_index = 0
     para_counter = 0
 
+    # Trạng thái kế thừa liên cảnh / liên shot cho Schema v2
+    running_loc_id: Optional[str] = None
+    running_loc_state = ""
+    running_time_of_day: Optional[str] = None
+    running_outfits: Dict[str, str] = dict(chapter_outfits)
+
     for s_idx, scene in enumerate(data.get("scenes") or [], start=1):
         scene_shots: List[Dict[str, Any]] = []
         scene_chunk_ids: List[int] = []
         scene_audio_chunks: List[Dict[str, Any]] = []
+
+        # Cập nhật mặc định cấp cảnh (scene defaults)
+        sc_loc = str(scene.get("location_id") or "").strip()
+        if sc_loc:
+            running_loc_id = sc_loc if sc_loc in locs.locations else (locs.resolve(sc_loc) or sc_loc)
+        sc_loc_state = str(scene.get("location_state_en") or "").strip()
+        if sc_loc_state:
+            running_loc_state = sc_loc_state
+        sc_tod = str(scene.get("time_of_day") or "").strip().lower()
+        if sc_tod in VALID_TIMES:
+            running_time_of_day = sc_tod
+        if isinstance(scene.get("outfits_en"), dict):
+            for cid, ov in scene["outfits_en"].items():
+                if cid in chars.characters and isinstance(ov, str) and ov.strip():
+                    running_outfits[cid] = resolve_outfit_value(chars, cid, ov, chapter)
 
         for sh_in_scene, shot in enumerate(scene.get("shots") or [], start=1):
             global_shot_index += 1
@@ -916,23 +1123,53 @@ def convert_director_script(
             focus = visual_speaker or (char_speaker if char_speaker in visible else (visible[0] if visible else None))
 
             raw_outfits = shot.get("outfits_en") if isinstance(shot.get("outfits_en"), dict) else {}
+            if is_v2:
+                for cid, ov in raw_outfits.items():
+                    if cid in chars.characters and isinstance(ov, str) and ov.strip():
+                        running_outfits[cid] = resolve_outfit_value(chars, cid, ov, chapter)
             outfits: Dict[str, str] = {}
             for cid in visible:
                 val = resolve_outfit_value(chars, cid, raw_outfits.get(cid), chapter)
                 if not val:
-                    val = chapter_outfits.get(cid) or chars.get_outfit(cid, chapter)
+                    val = running_outfits.get(cid) or chapter_outfits.get(cid) or chars.get_outfit(cid, chapter)
                 if val:
                     outfits[cid] = val
 
             dummy_errors: List[str] = []
-            props_en_str, props_state_from_list = _parse_props_en(shot.get("props_en"), props, "", dummy_errors)
+            props_en_str, props_state_from_list, prop_ids = _parse_props_en(
+                shot.get("props_en"), props, "", dummy_errors
+            )
             props_state_en = str(shot.get("props_state_en") or "").strip() or props_state_from_list
 
-            loc_id = str(shot.get("location_id") or scene.get("location_id") or "").strip() or None
-            if loc_id and loc_id not in locs.locations:
-                loc_id = locs.resolve(loc_id)
-            loc_state_en = str(shot.get("location_state_en") or "").strip()
-            time_of_day = infer_time_of_day(loc_state_en, shot.get("time_of_day"))
+            shot_loc = str(shot.get("location_id") or "").strip()
+            if shot_loc:
+                loc_id: Optional[str] = shot_loc if shot_loc in locs.locations else (locs.resolve(shot_loc) or shot_loc)
+                running_loc_id = loc_id
+            elif is_v2:
+                loc_id = running_loc_id
+            else:
+                loc_id = str(scene.get("location_id") or "").strip() or None
+                if loc_id and loc_id not in locs.locations:
+                    loc_id = locs.resolve(loc_id)
+
+            shot_loc_state = str(shot.get("location_state_en") or "").strip()
+            if shot_loc_state:
+                loc_state_en = shot_loc_state
+                running_loc_state = shot_loc_state
+            elif is_v2:
+                loc_state_en = running_loc_state
+            else:
+                loc_state_en = sc_loc_state
+
+            shot_tod = str(shot.get("time_of_day") or "").strip().lower()
+            if shot_tod in VALID_TIMES:
+                explicit_tod: Optional[str] = shot_tod
+                running_time_of_day = shot_tod
+            elif is_v2:
+                explicit_tod = running_time_of_day
+            else:
+                explicit_tod = sc_tod if sc_tod in VALID_TIMES else None
+            time_of_day = infer_time_of_day(loc_state_en, explicit_tod)
             mood_en = str(shot.get("mood_en") or "").strip() or loc_state_en
 
             raw_shot_type = str(shot.get("shot_type") or "medium_shot").strip()
@@ -949,6 +1186,10 @@ def convert_director_script(
             action_en = f"{action_start} -> {action_end}".strip(" ->")
             motion_prompt_en = str(shot.get("motion_prompt_en") or "").strip()
             camera_motion_en = str(shot.get("camera_motion_en") or "").strip()
+
+            visual_en = str(shot.get("visual_en") or "").strip()
+            image_prompt_en = str(shot.get("image_prompt_en") or "").strip()
+            subject_en = image_prompt_en or visual_en
 
             motion_mode = shot.get("motion")
             if motion_mode == "wan":
@@ -970,6 +1211,7 @@ def convert_director_script(
 
             meta: Dict[str, Any] = {
                 "external_director": True,
+                "schema_version": version,
                 "director_kind": kind,
                 "visual_type": visual_type,
                 "shot_role": shot_role,
@@ -986,13 +1228,15 @@ def convert_director_script(
                 "positions_en": str(shot.get("positions_en") or "").strip(),
                 "eyeline_en": str(shot.get("eyeline_en") or "").strip(),
                 "outfits": outfits,
-                "subject_en": str(shot.get("image_prompt_en") or "").strip(),
+                "visual_en": visual_en,
+                "subject_en": subject_en,
                 "action_start_en": action_start,
                 "action_end_en": action_end,
                 "action_en": action_en,
                 "expression_en": str(shot.get("expression_en") or "").strip(),
                 "props_en": props_en_str,
                 "props_state_en": props_state_en,
+                "prop_ids": prop_ids,
                 "location_id": loc_id,
                 "location_en": locs.description(loc_id) if loc_id else "",
                 "location_state_en": loc_state_en,
@@ -1046,6 +1290,535 @@ def convert_director_script(
     return directed_scenes, all_chunks
 
 
+# ----------------------------------------------------------- end-state handoff
+def _extract_props_for_state(
+    raw_props: Any,
+    props_registry: Optional[PropRegistry],
+) -> Tuple[List[str], List[str]]:
+    """Trả về `(prop_descriptions, prop_ids)` từ `shot.props_en` để lưu trạng thái cuối chương."""
+    descs: List[str] = []
+    pids: List[str] = []
+    if isinstance(raw_props, str):
+        text = raw_props.strip()
+        if text:
+            descs.append(text)
+            if props_registry is not None:
+                t_norm = CharacterRegistry._normalise(text)
+                t_ascii = normalize_no_diacritics(text)
+                for pid, rec in props_registry.props.items():
+                    terms = [pid, rec.get("name", ""), *(rec.get("aliases") or []), rec.get("visual_en", "")]
+                    for term in terms:
+                        if _term_in_text(term, t_norm, t_ascii):
+                            if pid not in pids:
+                                pids.append(pid)
+                            break
+    elif isinstance(raw_props, list):
+        for item in raw_props:
+            if isinstance(item, str) and item.strip():
+                descs.append(item.strip())
+            elif isinstance(item, dict):
+                pid = str(item.get("prop_id") or item.get("id") or "").strip()
+                if pid and (props_registry is None or pid in props_registry.props) and pid not in pids:
+                    pids.append(pid)
+                name = str(item.get("name_en") or item.get("name") or "").strip()
+                state = str(item.get("state_en") or item.get("state") or "").strip()
+                if name and state:
+                    descs.append(f"{name} ({state})")
+                elif name or state:
+                    descs.append(name or state)
+    return descs, pids
+
+
+def _build_ending_summary_vi(
+    data: Dict[str, Any],
+    last_loc_name: str,
+    last_action_end_en: str,
+) -> str:
+    """Tạo tóm tắt 2–3 câu mô tả kết thúc chương từ `summary_vi` và các cảnh cuối."""
+    sentences: List[str] = []
+    chap_sum = re.sub(r"\s+", " ", str(data.get("summary_vi") or "")).strip()
+    if chap_sum:
+        if chap_sum[-1] not in ".!?…":
+            chap_sum += "."
+        sentences.append(chap_sum)
+
+    scenes = data.get("scenes") or []
+    tail_scenes = scenes[-2:] if len(scenes) >= 2 else scenes
+    scene_notes: List[str] = []
+    for sc in tail_scenes:
+        if not isinstance(sc, dict):
+            continue
+        sc_sum = re.sub(r"\s+", " ", str(sc.get("summary_vi") or "")).strip()
+        if sc_sum:
+            if sc_sum[-1] not in ".!?…":
+                sc_sum += "."
+            if sc_sum not in sentences and sc_sum not in scene_notes:
+                scene_notes.append(sc_sum)
+    if scene_notes:
+        sentences.extend(scene_notes[:2])
+    elif scenes and isinstance(scenes[-1], dict):
+        last_text = clean_for_match(str(scenes[-1].get("text") or ""))
+        if last_text:
+            excerpt = last_text[-220:].lstrip(" ,;:")
+            if len(last_text) > 220:
+                # Bắt đầu ở ranh giới từ cho gọn
+                excerpt = excerpt.split(" ", 1)[-1] if " " in excerpt else excerpt
+                excerpt = "…" + excerpt
+            where = f" tại {last_loc_name}" if last_loc_name else ""
+            closing = f"Cuối chương{where}: {excerpt}"
+            if closing[-1] not in ".!?…":
+                closing += "."
+            sentences.append(closing)
+
+    if len(sentences) < 2 and last_action_end_en:
+        sentences.append(f"Trạng thái hành động kết thúc: {last_action_end_en.rstrip('.')}.")
+
+    return " ".join(sentences[:3]).strip()
+
+
+def extract_director_state(
+    data: Dict[str, Any],
+    chapter: int,
+    chars: CharacterRegistry,
+    locs: LocationRegistry,
+    props: Optional[PropRegistry] = None,
+) -> Dict[str, Any]:
+    """Trích xuất trạng thái cuối chương (`Chuong_XXXX.state.json`) từ kịch bản đã hợp lệ để bàn giao chương sau."""
+    target_ch = int(data.get("chapter") or chapter)
+    raw_obc = data.get("outfit_by_character") or {}
+    running_outfits_raw: Dict[str, str] = {
+        cid: str(val).strip()
+        for cid, val in raw_obc.items()
+        if isinstance(cid, str) and cid in chars.characters and isinstance(val, str) and val.strip()
+    }
+    running_outfits_en: Dict[str, str] = {
+        cid: resolve_outfit_value(chars, cid, val, target_ch)
+        for cid, val in running_outfits_raw.items()
+    }
+
+    running_loc_id = ""
+    running_loc_state = ""
+    running_tod: Optional[str] = None
+    last_mood_en = ""
+    last_action_end = ""
+    last_shot_chars: List[str] = []
+
+    char_states: Dict[str, Dict[str, Any]] = {}
+    for cid in data.get("characters_present") or []:
+        if isinstance(cid, str) and cid in chars.characters:
+            raw_ov = running_outfits_raw.get(cid, "")
+            en_ov = running_outfits_en.get(cid) or chars.get_outfit(cid, target_ch)
+            char_states[cid] = {
+                "name": chars.characters[cid].get("ten_chuan", cid),
+                "outfit_raw": raw_ov,
+                "outfit_en": en_ov,
+                "position_en": "",
+                "holding_props": [],
+                "holding_prop_ids": [],
+            }
+
+    scenes = data.get("scenes") or []
+    last_scene_chars: List[str] = []
+    last_scene_prop_ids: List[str] = []
+
+    for s_idx, scene in enumerate(scenes, start=1):
+        if not isinstance(scene, dict):
+            continue
+        is_last_scene = s_idx == len(scenes)
+        if is_last_scene:
+            last_scene_chars = []
+            last_scene_prop_ids = []
+
+        sc_loc = str(scene.get("location_id") or "").strip()
+        if sc_loc:
+            running_loc_id = sc_loc if sc_loc in locs.locations else (locs.resolve(sc_loc) or sc_loc)
+        sc_state = str(scene.get("location_state_en") or "").strip()
+        if sc_state:
+            running_loc_state = sc_state
+        sc_tod = str(scene.get("time_of_day") or "").strip().lower()
+        if sc_tod in VALID_TIMES:
+            running_tod = sc_tod
+        if isinstance(scene.get("outfits_en"), dict):
+            for cid, ov in scene["outfits_en"].items():
+                if cid in chars.characters and isinstance(ov, str) and ov.strip():
+                    running_outfits_raw[cid] = ov.strip()
+                    running_outfits_en[cid] = resolve_outfit_value(chars, cid, ov, target_ch)
+
+        for shot in scene.get("shots") or []:
+            if not isinstance(shot, dict):
+                continue
+            sh_loc = str(shot.get("location_id") or "").strip()
+            if sh_loc:
+                running_loc_id = sh_loc if sh_loc in locs.locations else (locs.resolve(sh_loc) or sh_loc)
+            sh_state = str(shot.get("location_state_en") or "").strip()
+            if sh_state:
+                running_loc_state = sh_state
+            sh_tod = str(shot.get("time_of_day") or "").strip().lower()
+            if sh_tod in VALID_TIMES:
+                running_tod = sh_tod
+            last_mood_en = str(shot.get("mood_en") or "").strip() or running_loc_state
+            last_action_end = str(shot.get("action_end_en") or "").strip()
+
+            if isinstance(shot.get("outfits_en"), dict):
+                for cid, ov in shot["outfits_en"].items():
+                    if cid in chars.characters and isinstance(ov, str) and ov.strip():
+                        running_outfits_raw[cid] = ov.strip()
+                        running_outfits_en[cid] = resolve_outfit_value(chars, cid, ov, target_ch)
+
+            visible = [
+                str(c).strip()
+                for c in (shot.get("visible_character_ids") or [])
+                if str(c).strip() in chars.characters
+            ]
+            last_shot_chars = list(visible)
+
+            pos_en = str(shot.get("positions_en") or "").strip()
+            prop_descs, prop_ids = _extract_props_for_state(shot.get("props_en"), props)
+
+            if is_last_scene:
+                for cid in visible:
+                    if cid not in last_scene_chars:
+                        last_scene_chars.append(cid)
+                spk = str(shot.get("speaker_id") or "").strip()
+                if spk in chars.characters and spk not in last_scene_chars:
+                    last_scene_chars.append(spk)
+                for pid in prop_ids:
+                    if pid not in last_scene_prop_ids:
+                        last_scene_prop_ids.append(pid)
+
+            for cid in visible:
+                entry = char_states.setdefault(
+                    cid,
+                    {
+                        "name": chars.characters[cid].get("ten_chuan", cid),
+                        "outfit_raw": running_outfits_raw.get(cid, ""),
+                        "outfit_en": running_outfits_en.get(cid) or chars.get_outfit(cid, target_ch),
+                        "position_en": "",
+                        "holding_props": [],
+                        "holding_prop_ids": [],
+                    },
+                )
+                if cid in running_outfits_raw:
+                    entry["outfit_raw"] = running_outfits_raw[cid]
+                if cid in running_outfits_en:
+                    entry["outfit_en"] = running_outfits_en[cid]
+                if pos_en:
+                    entry["position_en"] = pos_en
+                if prop_descs:
+                    entry["holding_props"] = prop_descs
+                if prop_ids:
+                    entry["holding_prop_ids"] = prop_ids
+
+    # Đảm bảo outfit cuối cùng được phản ánh cho mọi nhân vật có trong char_states
+    for cid, entry in char_states.items():
+        if cid in running_outfits_raw:
+            entry["outfit_raw"] = running_outfits_raw[cid]
+        if cid in running_outfits_en:
+            entry["outfit_en"] = running_outfits_en[cid]
+
+    present_chars = last_scene_chars or [
+        cid for cid in (data.get("characters_present") or []) if isinstance(cid, str) and cid in chars.characters
+    ]
+    active_prop_ids: List[str] = []
+    for pid in last_scene_prop_ids:
+        if pid not in active_prop_ids:
+            active_prop_ids.append(pid)
+    for cid in present_chars:
+        for pid in (char_states.get(cid) or {}).get("holding_prop_ids") or []:
+            if pid not in active_prop_ids:
+                active_prop_ids.append(pid)
+    if not active_prop_ids:
+        for pid in data.get("props_present") or []:
+            if isinstance(pid, str) and pid.strip() and pid.strip() not in active_prop_ids:
+                active_prop_ids.append(pid.strip())
+
+    eff_tod = infer_time_of_day(running_loc_state, running_tod)
+    loc_name = locs.locations.get(running_loc_id, {}).get("name", "") if running_loc_id else ""
+    ending_summary = _build_ending_summary_vi(data, loc_name, last_action_end)
+
+    return {
+        "schema_version": 1,
+        "chapter": target_ch,
+        "title": str(data.get("title") or f"Chương {target_ch}"),
+        "last_location": {
+            "location_id": running_loc_id,
+            "name": loc_name,
+            "location_state_en": running_loc_state,
+            "time_of_day": eff_tod,
+            "lighting_en": last_mood_en or running_loc_state,
+        },
+        "present_characters": present_chars,
+        "last_shot_characters": last_shot_chars,
+        "characters": char_states,
+        "active_prop_ids": active_prop_ids,
+        "ending_summary_vi": ending_summary,
+        "last_action_end_en": last_action_end,
+    }
+
+
+def save_director_state(
+    project: Any,
+    chapter: int,
+    data: Dict[str, Any],
+    chars: CharacterRegistry,
+    locs: LocationRegistry,
+    props: Optional[PropRegistry] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Trích xuất và lưu `projects/<slug>/director/Chuong_XXXX.state.json`."""
+    state = extract_director_state(data, chapter, chars, locs, props)
+    if hasattr(project, "director_state_path"):
+        state_path = project.director_state_path(chapter)
+    else:
+        out_dir = getattr(project, "director_dir", os.path.join(project.root, "director"))
+        state_path = os.path.join(out_dir, f"Chuong_{int(chapter):04d}.state.json")
+    write_json(state_path, state)
+    return state_path, state
+
+
+def load_prev_director_state(project: Any, chapter: int) -> Optional[Dict[str, Any]]:
+    """Đọc `Chuong_{chapter-1:04d}.state.json` nếu tồn tại và hợp lệ."""
+    prev_ch = int(chapter) - 1
+    if prev_ch < 1:
+        return None
+    if hasattr(project, "director_state_path"):
+        path = project.director_state_path(prev_ch)
+    else:
+        out_dir = getattr(project, "director_dir", os.path.join(project.root, "director"))
+        path = os.path.join(out_dir, f"Chuong_{prev_ch:04d}.state.json")
+    if not os.path.isfile(path):
+        return None
+    data = read_json(path, None)
+    return data if isinstance(data, dict) else None
+
+
+# ------------------------------------------------------------------ slim bible
+def _term_in_text(term: str, text_norm: str, text_ascii: str) -> bool:
+    t_norm = CharacterRegistry._normalise(term)
+    t_ascii = normalize_no_diacritics(term)
+    if len(t_ascii) < 2:
+        return False
+    if t_norm and re.search(r"(?<!\w)" + re.escape(t_norm) + r"(?!\w)", text_norm):
+        return True
+    if t_ascii and re.search(r"(?<!\w)" + re.escape(t_ascii) + r"(?!\w)", text_ascii):
+        return True
+    return False
+
+
+def _active_outfit_for_chapter(chars: CharacterRegistry, char_id: str, chapter: int) -> Tuple[str, str]:
+    """Trả về `(outfit_id, description_en)` của trang phục có hiệu lực tại `chapter`."""
+    states = chars.characters.get(char_id, {}).get("outfit_states") or []
+    valid = [
+        s
+        for s in states
+        if isinstance(s, dict)
+        and int(s.get("valid_from_ch", 1)) <= chapter
+        and (s.get("valid_to_ch") is None or int(s["valid_to_ch"]) >= chapter)
+    ]
+    if valid:
+        st = valid[-1]
+        return str(st.get("outfit_id") or "").strip(), str(st.get("description_en") or "").strip()
+    return "", chars.get_outfit(char_id, chapter).strip()
+
+
+def filter_slim_bible(
+    chapter_text: str,
+    chapter: int,
+    chars: CharacterRegistry,
+    locs: LocationRegistry,
+    props: Optional[PropRegistry] = None,
+    prev_state: Optional[Dict[str, Any]] = None,
+    prev_summary: Optional[Dict[str, Any]] = None,
+    max_main_characters: int = DEFAULT_MAX_MAIN_CHARS,
+) -> Dict[str, Any]:
+    """Lọc Story Bible tinh gọn chỉ gồm nhân vật, địa điểm, đạo cụ liên quan đến chương này.
+
+    Bao gồm:
+    - Khớp tên chuẩn hoặc bí danh (có dấu lẫn không dấu tiếng Việt) trong văn bản chương;
+    - Mang sang từ trạng thái cuối chương trước (`prev_state` / `prev_summary`);
+    - Nhân vật vai chính (`role == "main"`, giới hạn tối đa `max_main_characters`).
+
+    Mỗi mục ở dạng compact (chỉ trường cốt lõi + trang phục hiệu lực của chương, không xuất full JSON).
+    """
+    text_norm = CharacterRegistry._normalise(chapter_text)
+    text_ascii = normalize_no_diacritics(chapter_text)
+
+    # 1. ID mang sang từ chương trước
+    carry_chars: List[str] = []
+    carry_locs: List[str] = []
+    carry_props: List[str] = []
+
+    if isinstance(prev_state, dict):
+        for cid in (
+            list(prev_state.get("present_characters") or [])
+            + list(prev_state.get("last_shot_characters") or [])
+            + list((prev_state.get("characters") or {}).keys())
+        ):
+            if isinstance(cid, str) and cid in chars.characters and cid not in carry_chars:
+                carry_chars.append(cid)
+        last_loc_id = str((prev_state.get("last_location") or {}).get("location_id") or "").strip()
+        if last_loc_id and last_loc_id in locs.locations and last_loc_id not in carry_locs:
+            carry_locs.append(last_loc_id)
+        if props is not None:
+            raw_carry_props = list(prev_state.get("active_prop_ids") or [])
+            for c_entry in (prev_state.get("characters") or {}).values():
+                if isinstance(c_entry, dict):
+                    raw_carry_props.extend(c_entry.get("holding_prop_ids") or [])
+            for pid in raw_carry_props:
+                if isinstance(pid, str) and pid in props.props and pid not in carry_props:
+                    carry_props.append(pid)
+
+    if isinstance(prev_summary, dict):
+        for cid in prev_summary.get("active_character_ids") or []:
+            if isinstance(cid, str) and cid in chars.characters and cid not in carry_chars:
+                carry_chars.append(cid)
+        prev_lid = str(prev_summary.get("current_location_id") or "").strip()
+        if prev_lid and prev_lid in locs.locations and prev_lid not in carry_locs:
+            carry_locs.append(prev_lid)
+
+    # 2. Lọc nhân vật: khớp văn bản + mang sang + vai chính (có giới hạn)
+    selected_char_ids: List[str] = []
+    for cid, rec in chars.characters.items():
+        terms = [rec.get("ten_chuan", ""), *(rec.get("ten_goi_khac") or [])]
+        if any(_term_in_text(t, text_norm, text_ascii) for t in terms if t):
+            selected_char_ids.append(cid)
+    for cid in carry_chars:
+        if cid not in selected_char_ids:
+            selected_char_ids.append(cid)
+
+    main_candidates = [
+        (cid, rec)
+        for cid, rec in chars.characters.items()
+        if chars.get_role(cid) == "main"
+    ]
+    main_candidates.sort(
+        key=lambda item: (
+            -int(item[1].get("mentions") or 0),
+            -int(item[1].get("last_seen_chapter") or 0),
+            item[0],
+        )
+    )
+    for cid, _ in main_candidates[: max(0, int(max_main_characters))]:
+        if cid not in selected_char_ids:
+            selected_char_ids.append(cid)
+
+    slim_chars: List[Dict[str, Any]] = []
+    for cid in selected_char_ids:
+        rec = chars.characters[cid]
+        outfit_id, outfit_en = _active_outfit_for_chapter(chars, cid, chapter)
+        item: Dict[str, Any] = {
+            "id": cid,
+            "name": str(rec.get("ten_chuan") or cid),
+            "aliases": [str(a) for a in (rec.get("ten_goi_khac") or []) if str(a).strip()],
+            "gender": chars.get_gender(cid),
+            "age_group": chars.get_age_group(cid),
+            "role": chars.get_role(cid),
+            "appearance_en": _shorten_text(rec.get("ngoai_hinh_en") or "", 220),
+        }
+        if outfit_id:
+            item["outfit_id"] = outfit_id
+        item["outfit_en"] = _shorten_text(outfit_en, 200)
+        slim_chars.append(item)
+
+    # 3. Lọc địa điểm: khớp văn bản + mang sang
+    selected_loc_ids: List[str] = []
+    for lid, rec in locs.locations.items():
+        terms = [rec.get("name", ""), *(rec.get("aliases") or [])]
+        if any(_term_in_text(t, text_norm, text_ascii) for t in terms if t):
+            selected_loc_ids.append(lid)
+    for lid in carry_locs:
+        if lid not in selected_loc_ids:
+            selected_loc_ids.append(lid)
+
+    slim_locs: List[Dict[str, Any]] = []
+    for lid in selected_loc_ids:
+        rec = locs.locations[lid]
+        entry: Dict[str, Any] = {
+            "id": lid,
+            "name": str(rec.get("name") or lid),
+            "aliases": [str(a) for a in (rec.get("aliases") or []) if str(a).strip()],
+            "description_en": _shorten_text(rec.get("description_en") or "", 220),
+        }
+        state_en = locs.state_at(lid, chapter)
+        if state_en:
+            entry["state_en"] = _shorten_text(state_en, 160)
+        slim_locs.append(entry)
+
+    # 4. Lọc đạo cụ: khớp văn bản + mang sang
+    selected_prop_ids: List[str] = []
+    slim_props: List[Dict[str, Any]] = []
+    if props is not None:
+        for pid, rec in props.props.items():
+            terms = [rec.get("name", ""), *(rec.get("aliases") or [])]
+            if any(_term_in_text(t, text_norm, text_ascii) for t in terms if t):
+                selected_prop_ids.append(pid)
+        for pid in carry_props:
+            if pid not in selected_prop_ids:
+                selected_prop_ids.append(pid)
+
+        for pid in selected_prop_ids:
+            rec = props.props[pid]
+            p_entry: Dict[str, Any] = {
+                "id": pid,
+                "name": str(rec.get("name") or pid),
+                "aliases": [str(a) for a in (rec.get("aliases") or []) if str(a).strip()],
+                "category": str(rec.get("category") or "artifact"),
+                "visual_en": _shorten_text(rec.get("visual_en") or "", 180),
+            }
+            owner = props.owner_at(pid, chapter)
+            if owner:
+                p_entry["owner"] = owner
+            slim_props.append(p_entry)
+
+    return {
+        "characters": slim_chars,
+        "locations": slim_locs,
+        "props": slim_props,
+        "character_ids": selected_char_ids,
+        "location_ids": selected_loc_ids,
+        "prop_ids": selected_prop_ids,
+    }
+
+
+def _format_compact_json_lines(items: List[Dict[str, Any]]) -> str:
+    if not items:
+        return "[]"
+    return "[\n" + ",\n".join(json.dumps(it, ensure_ascii=False, separators=(",", ":")) for it in items) + "\n]"
+
+
+def _compact_schema_v2_reference() -> str:
+    """Bản tóm lược gọn nhẹ Schema v2 nhúng trong prompt pack (chi tiết đầy đủ ở `docs/DIRECTOR_SCRIPT.md`)."""
+    return (
+        "Xuất **JSON chuẩn Schema v2 (`schema_version: 2`)**, khuyến khích **minified JSON** (không thụt lề thừa) để tiết kiệm 35–45% token.\n\n"
+        "### Root Object\n"
+        "- `schema_version`: `2`\n"
+        "- `chapter`: số chương (`int`), `title`, `summary_vi` (2–4 câu tiếng Việt)\n"
+        "- `characters_present`: `[char_id]`, `location_ids`: `[loc_id]`, `props_present`: `[prop_id]` (tùy chọn)\n"
+        "- `outfit_by_character`: `{char_id: outfit_id_hoặc_mô_tả_EN}` (ưu tiên dùng `outfit_id` trong Slim Bible)\n"
+        "- `scenes`: danh sách cảnh (`scene_index`, `text`, mặc định cấp cảnh: `location_id`, `location_state_en`, `time_of_day`, `outfits_en`, `summary_vi`, `shots`)\n\n"
+        "### Kế thừa mặc định cấp cảnh -> shot (chỉ ghi ở shot khi THAY ĐỔI)\n"
+        "- Cảnh khai báo mặc định `location_id`, `location_state_en`, `time_of_day` (`day|night|dawn|dusk|indoor`), `outfits_en`.\n"
+        "- Shot chỉ cần ghi lại các trường đó khi thay đổi (vd: đổi địa điểm, đổi ánh sáng, hoặc đổi trang phục kèm `outfit_changed: true`).\n"
+        "- `outfits_en`, `props_en`, `lipsync` (mặc định `false`), `continuity_note` (mặc định `\"\"`), `positions_en`/`eyeline_en`/`expression_en` (khi `population_mode:\"none\"`) có thể bỏ qua nếu không dùng.\n\n"
+        "### Trường từng shot (v2)\n"
+        "- Bắt buộc: `text` (khớp nguyên văn 100%), `kind` (`narration|dialogue|inner_thought|system_voice|action`), `speaker_id` (`char_id|narrator|system`), `visible_character_ids` (tối đa 2), `population_mode` (`none|single|pair`), `shot_type` (`wide_shot|medium_shot|close_up|over_shoulder|insert|low_angle|high_angle|profile`), `camera_motion_en`, `action_start_en`, `action_end_en`, `visual_en`, `motion_prompt_en`.\n"
+        "- Khi có nhân vật: `positions_en` (bắt buộc cho `pair`), `eyeline_en`, `expression_en`. Khi có đạo cụ: `props_en` (chuỗi hoặc `[{\"prop_id\",\"name_en\",\"state_en\"}]`).\n"
+        "- **Giới hạn gọn để tiết kiệm token:**\n"
+        f"  - `visual_en` (**<= {V2_MAX_VISUAL_WORDS} từ**): CHỈ ghi chi tiết thị giác riêng của shot chưa có trong các trường cấu trúc. KHÔNG lặp lại trang phục, vị trí, địa điểm, ánh sáng, ngoại hình hay style (`compile()` tự ghép đủ).\n"
+        f"  - `motion_prompt_en` (**<= {V2_MAX_MOTION_WORDS} từ**): quán tính áo/tóc/môi trường sống động (cấm `subtle breathing`).\n"
+        f"  - `continuity_note` (**<= {V2_MAX_CONTINUITY_WORDS} từ**): ghi ngắn nối hành động/trạng thái từ shot trước.\n"
+        "- `image_prompt_en`: tùy chọn (bỏ qua trong v2).\n\n"
+        "### 8 Luật sắt bắt buộc\n"
+        "1. Toàn vẹn văn bản 100%: ghép `scene.text` == văn bản chương; ghép `shot.text` == `scene.text`.\n"
+        "2. Chỉ dùng ID có trong Story Bible ở mục 3.\n"
+        "3. `inner_thought` (`lipsync: false`, chỉ vẽ người nghĩ hoặc `[]`); `system_voice` (`speaker_id: \"system\"`, `lipsync: false`, cấm UI game).\n"
+        "4. `dialogue`: `speaker_id` phải trong `visible_character_ids`; `lipsync: true` CHỈ khi `population_mode: \"single\"`.\n"
+        "5. Không lặp 3 shot liên tiếp cùng `shot_type`; không lặp 2 shot liên tiếp cùng `shot_type` + tư thế.\n"
+        "6. Đồng nhất trang phục theo `outfit_by_character` trừ khi truyện đổi đồ (`outfit_changed: true`).\n"
+        "7. Tu sĩ trẻ 20–28 tuổi (trừ khi truyện tả già); nam giới nam tính rõ ràng.\n"
+        "8. Liền mạch giữa các shot: `action_start_en` shot sau nối tiếp `action_end_en` shot trước; mỗi shot 2–5 giây (~25–70 ký tự tiếng Việt)."
+    )
+
+
 # ----------------------------------------------------------- prompt pack & CLI
 def _load_schema_doc(repo_root: str) -> str:
     doc_path = os.path.join(repo_root, "docs", "DIRECTOR_SCRIPT.md")
@@ -1055,10 +1828,20 @@ def _load_schema_doc(repo_root: str) -> str:
                 return handle.read().strip()
         except OSError:
             pass
-    return (
-        "Schema version 1: chapter, title, summary_vi, characters_present, location_ids, "
-        "outfit_by_character, scenes[].shots[] với text khớp nguyên văn."
-    )
+    return _compact_schema_v2_reference()
+
+
+def _trim_state_for_pack(state: Dict[str, Any], max_chars: int = 6000) -> Dict[str, Any]:
+    """Đảm bảo state chương trước trong prompt pack gọn trong ~1–2k token (~6000 ký tự)."""
+    raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    if len(raw) <= max_chars:
+        return state
+    trimmed = dict(state)
+    present = set(trimmed.get("present_characters") or []) | set(trimmed.get("last_shot_characters") or [])
+    chars_map = trimmed.get("characters") or {}
+    if isinstance(chars_map, dict) and present:
+        trimmed["characters"] = {k: v for k, v in chars_map.items() if k in present}
+    return trimmed
 
 
 def build_director_pack(
@@ -1069,8 +1852,9 @@ def build_director_pack(
     art: Dict[str, Any],
     series: Dict[str, Any],
     repo_root: str,
+    max_main_characters: int = DEFAULT_MAX_MAIN_CHARS,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Tạo file prompt pack `projects/<slug>/director/Chuong_XXXX.prompt.md` cho LLM đạo diễn ngoài."""
+    """Tạo file prompt pack tinh gọn `projects/<slug>/director/Chuong_XXXX.prompt.md` cho LLM đạo diễn ngoài (Schema v2)."""
     with open(chapter_path, "r", encoding="utf-8") as handle:
         raw_text = handle.read()
     paragraphs = cleaned_chapter_paragraphs(raw_text)
@@ -1080,28 +1864,40 @@ def build_director_pack(
     title = chapter_title(paragraphs) or f"Chương {chapter}"
     cleaned_body = "\n\n".join(paragraphs)
 
-    chars_data = read_json(project.characters_path, {}) or {}
-    locs_data = read_json(project.locations_path, {}) or {}
-    props_data = read_json(project.props_path, {}) or {}
+    chars_reg = CharacterRegistry(project.characters_path)
+    locs_reg = LocationRegistry(project.locations_path)
+    props_reg = PropRegistry(project.props_path)
 
-    # Tóm tắt chương liền trước (nếu có) để giữ mạch liên tục
+    # Ưu tiên state cuối chương liền trước (Chuong_{N-1}.state.json); dự phòng chapter_summaries.json
+    prev_state = load_prev_director_state(project, chapter)
     prev_summary: Dict[str, Any] = {}
-    summaries_file = os.path.join(project.bible_dir, "chapter_summaries.json")
-    all_summaries = read_json(summaries_file, {}) or {}
-    entries = all_summaries.get("chapters", {}) if isinstance(all_summaries, dict) else {}
-    if isinstance(entries, dict):
-        eligible = []
-        for k, v in entries.items():
-            try:
-                num = int(k)
-            except (TypeError, ValueError):
-                continue
-            if num < chapter and isinstance(v, dict):
-                eligible.append((num, v))
-        if eligible:
-            prev_summary = max(eligible, key=lambda item: item[0])[1]
+    if not prev_state:
+        summaries_file = os.path.join(project.bible_dir, "chapter_summaries.json")
+        all_summaries = read_json(summaries_file, {}) or {}
+        entries = all_summaries.get("chapters", {}) if isinstance(all_summaries, dict) else {}
+        if isinstance(entries, dict):
+            eligible = []
+            for k, v in entries.items():
+                try:
+                    num = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if num < chapter and isinstance(v, dict):
+                    eligible.append((num, v))
+            if eligible:
+                prev_summary = max(eligible, key=lambda item: item[0])[1]
 
-    schema_doc = _load_schema_doc(repo_root)
+    slim = filter_slim_bible(
+        chapter_text=cleaned_body,
+        chapter=chapter,
+        chars=chars_reg,
+        locs=locs_reg,
+        props=props_reg,
+        prev_state=prev_state,
+        prev_summary=prev_summary or None,
+        max_main_characters=max_main_characters,
+    )
+
     target_filename = f"Chuong_{chapter:04d}.director.json"
     out_dir = getattr(project, "director_dir", os.path.join(project.root, "director"))
     os.makedirs(out_dir, exist_ok=True)
@@ -1112,49 +1908,53 @@ def build_director_pack(
         "",
         "## 1. Thông tin chương & phong cách",
         f"- **Dự án:** `{project.slug}` ({series.get('title') or project.slug})",
-        f"- **Chương:** `{chapter}`",
-        f"- **Tiêu đề:** `{title}`",
-        f"- **File kịch bản đầu ra cần tạo:** `{target_filename}`",
-        f"- **Thể loại (`genre`):** `{style.get('id') or series.get('genre', '')}` — {style.get('name', '')}",
-        f"- **Phong cách vẽ (`art_style`):** `{series.get('art_style', 'donghua_3d')}` — {art.get('name', '')}",
-        f"- **Thế giới (`world_en`):** {series.get('setting_en') or style.get('world_en', '')}",
-        f"- **Thời đại (`era_en`):** {series.get('era_en') or '(theo thể loại)'}",
-        "",
-        "### Quy tắc thế giới & tạo hình từ Style Preset",
+        f"- **Chương:** `{chapter}` — `{title}`",
+        f"- **Đầu ra:** `{target_filename}` (**Schema v2**, khuyến khích minified JSON)",
+        f"- **Thể loại / Phong cách:** `{style.get('id') or series.get('genre', '')}` | `{series.get('art_style', 'donghua_3d')}`",
+        f"- **Thế giới / Thời đại:** {series.get('setting_en') or style.get('world_en', '')} | {series.get('era_en') or '(theo thể loại)'}",
         f"- **Director rules:** {style.get('director_rules_en', '')}",
         f"- **Character rules:** {style.get('character_rules_en', '')}",
         f"- **Location rules:** {style.get('location_rules_en', '')}",
         f"- **Typical props:** {style.get('props_en', '')}",
-        f"- **Art style positive:** {art.get('positive', '')}",
-        f"- **Art style negative (tránh):** {art.get('negative', '')}",
         "",
     ]
 
-    if prev_summary:
+    if prev_state:
+        prev_ch = prev_state.get("chapter", chapter - 1)
+        pack_state = _trim_state_for_pack(prev_state)
+        sections.extend([
+            f"## 2. Trạng thái cuối chương trước (`Chuong_{int(prev_ch):04d}.state.json` — BẮT BUỘC tiếp nối)",
+            "Hãy tiếp nối trực tiếp từ trạng thái bên dưới (giữ nguyên địa điểm, thời điểm, ánh sáng, trang phục, vị trí và đạo cụ đang cầm của các nhân vật có mặt, trừ khi văn bản chương mới nêu rõ chuyển cảnh / bước nhảy thời gian / đổi đồ):",
+            "```json",
+            json.dumps(pack_state, ensure_ascii=False, separators=(",", ":")),
+            "```",
+            "",
+        ])
+    elif prev_summary:
         sections.extend([
             "## 2. Tóm tắt chương trước (giữ mạch liên tục)",
             "```json",
-            json.dumps(prev_summary, ensure_ascii=False, indent=2),
+            json.dumps(prev_summary, ensure_ascii=False, separators=(",", ":")),
             "```",
             "",
         ])
 
     sections.extend([
-        "## 3. Story Bible (chỉ dùng đúng ID có trong JSON bên dưới)",
+        f"## 3. Slim Story Bible (đã lọc cho chương {chapter} — chỉ dùng đúng ID bên dưới)",
         "",
-        "### 3.1. Character Bible (`bible/characters.json`)",
+        f"### 3.1. Characters ({len(slim['characters'])}/{len(chars_reg.characters)})",
         "```json",
-        json.dumps(chars_data, ensure_ascii=False, indent=2),
+        _format_compact_json_lines(slim["characters"]),
         "```",
         "",
-        "### 3.2. Location Bible (`bible/locations.json`)",
+        f"### 3.2. Locations ({len(slim['locations'])}/{len(locs_reg.locations)})",
         "```json",
-        json.dumps(locs_data, ensure_ascii=False, indent=2),
+        _format_compact_json_lines(slim["locations"]),
         "```",
         "",
-        "### 3.3. Prop Bible (`bible/props.json`)",
+        f"### 3.3. Props ({len(slim['props'])}/{len(props_reg.props)})",
         "```json",
-        json.dumps(props_data, ensure_ascii=False, indent=2),
+        _format_compact_json_lines(slim["props"]),
         "```",
         "",
         "## 4. Văn bản chương đã làm sạch (BẮT BUỘC giữ nguyên văn 100%, không thêm/bớt từ)",
@@ -1162,15 +1962,18 @@ def build_director_pack(
         cleaned_body,
         "```",
         "",
-        "## 5. Schema v1 & Quy tắc Đạo diễn (`docs/DIRECTOR_SCRIPT.md`)",
+        "## 5. Tóm lược Schema v2 & 8 Luật sắt (`docs/DIRECTOR_SCRIPT.md`)",
         "",
-        schema_doc,
+        _compact_schema_v2_reference(),
         "",
     ])
 
+    pack_text = "\n".join(sections)
     with open(out_path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(sections))
+        handle.write(pack_text)
 
+    pack_chars = len(pack_text)
+    est_tokens = estimate_tokens(pack_chars)
     info = {
         "path": out_path,
         "target_script": os.path.join(out_dir, target_filename),
@@ -1178,9 +1981,15 @@ def build_director_pack(
         "title": title,
         "paragraphs": len(paragraphs),
         "chars_len": len(cleaned_body),
-        "bible_characters": len(chars_data),
-        "bible_locations": len(locs_data),
-        "bible_props": len(props_data),
+        "pack_chars": pack_chars,
+        "estimated_tokens": est_tokens,
+        "bible_characters": len(slim["characters"]),
+        "bible_characters_total": len(chars_reg.characters),
+        "bible_locations": len(slim["locations"]),
+        "bible_locations_total": len(locs_reg.locations),
+        "bible_props": len(slim["props"]),
+        "bible_props_total": len(props_reg.props),
+        "has_prev_state": prev_state is not None,
     }
     return out_path, info
 
@@ -1194,7 +2003,8 @@ def format_director_report(filepath: str, result: DirectorScriptResult) -> str:
 
     st = result.stats or {}
     if st:
-        lines.append(f"Chương  : {st.get('chapter')} — {st.get('title')}")
+        ver_tag = f" (Schema v{st['schema_version']})" if st.get("schema_version") else ""
+        lines.append(f"Chương  : {st.get('chapter')} — {st.get('title')}{ver_tag}")
         lines.append(
             f"Cảnh/Shot: {st.get('scenes', 0)} cảnh | {st.get('shots', 0)} shot "
             f"(TB {st.get('avg_shots_per_scene', 0):.2f} shot/cảnh) | "

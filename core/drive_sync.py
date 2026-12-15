@@ -222,11 +222,11 @@ class DriveSync:
                 return 124
         return result.returncode
 
-    def upload(self, local_path: str, subfolder: str = "", delete_after: bool = False) -> bool:
+    def upload(self, local_path: str, subfolder: str = "", delete_after: bool = False, force: bool = False) -> bool:
         if not self.enabled or not os.path.exists(local_path):
             return False
         marker = f"{local_path}.uploaded"
-        if os.path.exists(marker):
+        if not force and os.path.exists(marker):
             return True
         if not self.available():
             log("Thiếu Drive mount hoặc rclone/rclone.conf; giữ file cục bộ.", "Drive")

@@ -8,6 +8,8 @@
   python studio.py sync   ten_du_an <push|pull> [--chapters-folder thu_muc]
   python studio.py director-pack  ten_du_an --ch N
   python studio.py director-check ten_du_an --ch N [--file duong_dan]
+  python studio.py director-state ten_du_an --ch N [--file duong_dan]
+  python studio.py director-batch ten_du_an --ch 1-10 [--agent-cmd "..."] [--upload] [--retries 1] [--skip-existing]
   python studio.py voices
   python studio.py check
   python studio.py styles
@@ -267,10 +269,8 @@ def cmd_sync(cfg, args) -> None:
 
 
 def cmd_director_pack(cfg, args) -> None:
+    from core.director_batch import resolve_chapter_style_art
     from core.director_script import build_director_pack
-    from core.series_analyzer import heuristic_genre, heuristic_themes
-    from core.style import apply_themes, genre_for_chapter, load_art_style, load_style
-    from core.text_processor import clean_paragraphs
 
     project = open_project(cfg, args.name)
     chapter_path = project.chapter_file(args.ch)
@@ -280,22 +280,7 @@ def cmd_director_pack(cfg, args) -> None:
     series = project.load_series()
     with open(chapter_path, "r", encoding="utf-8") as handle:
         raw_text = handle.read()
-    sample = "\n".join(clean_paragraphs(raw_text))[:6000]
-
-    genre = series.get("genre")
-    if genre in (None, "", "auto"):
-        genre = heuristic_genre(sample)
-    else:
-        genre = genre_for_chapter(series, args.ch)
-    themes = series.get("themes")
-    if themes in (None, "", "auto"):
-        themes = heuristic_themes(sample)
-    elif not isinstance(themes, list):
-        themes = [t.strip() for t in str(themes).split(",") if t.strip() and t.strip() != "auto"]
-
-    style = apply_themes(load_style(genre), themes)
-    art_name = series.get("art_style") or cfg.get("series", {}).get("default_art_style", "donghua_3d")
-    art = load_art_style(art_name)
+    style, art = resolve_chapter_style_art(cfg, series, args.ch, raw_text)
 
     out_path, info = build_director_pack(
         project=project,
@@ -309,14 +294,24 @@ def cmd_director_pack(cfg, args) -> None:
     print(f"[OK] Đã tạo director prompt pack: {out_path}")
     print(
         f"     Chương {info['chapter']} ({info['title']}): {info['paragraphs']} đoạn, {info['chars_len']} ký tự | "
-        f"Bible: {info['bible_characters']} nhân vật, {info['bible_locations']} địa điểm, {info['bible_props']} đạo cụ"
+        f"Slim Bible: {info['bible_characters']}/{info['bible_characters_total']} nhân vật, "
+        f"{info['bible_locations']}/{info['bible_locations_total']} địa điểm, "
+        f"{info['bible_props']}/{info['bible_props_total']} đạo cụ"
+    )
+    print(
+        f"     Ước lượng pack: {info['pack_chars']:,} ký tự (~{info['estimated_tokens']:,} tokens @ chars/3.5) | "
+        f"State chương trước: {'có' if info.get('has_prev_state') else 'không'}"
     )
     print(f"     File kịch bản đầu ra dự kiến: {info['target_script']}")
 
 
 def cmd_director_check(cfg, args) -> None:
     from core.character_registry import CharacterRegistry
-    from core.director_script import format_director_report, load_and_validate_director_script
+    from core.director_script import (
+        format_director_report,
+        load_and_validate_director_script,
+        save_director_state,
+    )
     from core.location_registry import LocationRegistry
     from core.prop_registry import PropRegistry
     from core.text_processor import clean_paragraphs
@@ -343,7 +338,84 @@ def cmd_director_check(cfg, args) -> None:
         script_path, paragraphs, chapter=args.ch, chars=chars, locs=locs, props=props
     )
     print(format_director_report(script_path, result))
+    if result.ok and result.data is not None:
+        state_path, _ = save_director_state(project, args.ch, result.data, chars, locs, props)
+        print(f"[OK] Đã lưu trạng thái cuối chương: {state_path}")
     sys.exit(0 if result.ok else 1)
+
+
+def cmd_director_state(cfg, args) -> None:
+    from core.character_registry import CharacterRegistry
+    from core.director_script import (
+        format_director_report,
+        load_and_validate_director_script,
+        save_director_state,
+    )
+    from core.location_registry import LocationRegistry
+    from core.prop_registry import PropRegistry
+    from core.text_processor import clean_paragraphs
+
+    project = open_project(cfg, args.name)
+    chapter_path = project.chapter_file(args.ch)
+    if not chapter_path:
+        sys.exit(f"Không tìm thấy file chương {args.ch} trong {project.chapters_dir}")
+
+    script_path = args.file or project.find_director_script(args.ch, chapter_path)
+    if not script_path:
+        sys.exit(
+            f"[XX] Không tìm thấy kịch bản đạo diễn cho chương {args.ch}.\n"
+            f"     Đã tìm tại: {project.director_script_path(args.ch)} và thư mục {project.chapters_dir}"
+        )
+
+    with open(chapter_path, "r", encoding="utf-8") as handle:
+        paragraphs = clean_paragraphs(handle.read())
+
+    chars = CharacterRegistry(project.characters_path)
+    locs = LocationRegistry(project.locations_path)
+    props = PropRegistry(project.props_path)
+    result = load_and_validate_director_script(
+        script_path, paragraphs, chapter=args.ch, chars=chars, locs=locs, props=props
+    )
+    if not result.ok or result.data is None:
+        print(format_director_report(script_path, result))
+        sys.exit(1)
+
+    state_path, state = save_director_state(project, args.ch, result.data, chars, locs, props)
+    last_loc = state.get("last_location") or {}
+    print(f"[OK] Đã trích xuất trạng thái cuối chương {args.ch}: {state_path}")
+    print(
+        f"     Bối cảnh cuối: {last_loc.get('location_id') or '-'} ({last_loc.get('time_of_day') or '-'}) | "
+        f"Nhân vật có mặt: {', '.join(state.get('present_characters') or []) or 'không'}"
+    )
+    print(f"     Tóm tắt cuối : {state.get('ending_summary_vi') or '-'}")
+    sys.exit(0)
+
+
+def cmd_director_batch(cfg, args) -> None:
+    from core.director_batch import run_director_batch
+
+    project = open_project(cfg, args.name)
+    chapters = parse_range(args.ch)
+    if not chapters:
+        sys.exit("Cần chỉ định phạm vi chương hợp lệ bằng --ch (ví dụ: --ch 1-10 hoặc --ch 1,3,5).")
+
+    summary = run_director_batch(
+        cfg=cfg,
+        project=project,
+        chapters=sorted(chapters),
+        repo_root=ROOT,
+        agent_cmd=args.agent_cmd,
+        upload=bool(args.upload),
+        retries=int(args.retries),
+        skip_existing=bool(args.skip_existing),
+    )
+    print(
+        f"\n[Batch] Thành công: {len(summary['succeeded'])} | Bỏ qua: {len(summary['skipped'])} | "
+        f"Tổng ước lượng token: input ~{summary['total_input_tokens_est']:,}, "
+        f"output ~{summary['total_output_tokens_est']:,}"
+    )
+    print(f"[Batch] Log CSV: {summary['log_path']}")
+    sys.exit(0 if summary["ok"] else 1)
 
 
 def cmd_check(cfg, args) -> None:
@@ -498,11 +570,26 @@ def main() -> None:
     p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
     p.set_defaults(func=cmd_director_pack)
 
-    p = sub.add_parser("director-check", help="Kiểm tra tính hợp lệ và thống kê kịch bản đạo diễn ngoài (.director.json)")
+    p = sub.add_parser("director-check", help="Kiểm tra tính hợp lệ, thống kê và tự lưu .state.json từ kịch bản đạo diễn ngoài")
     p.add_argument("name")
     p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
     p.add_argument("--file", default=None, help="Đường dẫn file .director.json tùy chọn (mặc định tự tìm)")
     p.set_defaults(func=cmd_director_check)
+
+    p = sub.add_parser("director-state", help="Trích xuất Chuong_XXXX.state.json từ kịch bản đạo diễn đã hợp lệ")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
+    p.add_argument("--file", default=None, help="Đường dẫn file .director.json tùy chọn (mặc định tự tìm)")
+    p.set_defaults(func=cmd_director_state)
+
+    p = sub.add_parser("director-batch", help="Chạy hàng loạt đạo diễn ngoài theo từng phiên/chương + bàn giao state")
+    p.add_argument("name")
+    p.add_argument("--ch", required=True, help="Phạm vi chương, ví dụ: 1-10 hoặc 1,3,5-8")
+    p.add_argument("--agent-cmd", default=None, help="Ghi đè lệnh CLI chạy agent (mặc định lấy từ settings.yaml > director.agent_cmd)")
+    p.add_argument("--upload", action="store_true", help="Tự chép kịch bản hợp lệ lên Google Drive <Series>/input/")
+    p.add_argument("--retries", type=int, default=1, help="Số lần thử lại khi director-check báo lỗi (mặc định: 1)")
+    p.add_argument("--skip-existing", action="store_true", help="Bỏ qua chương đã có kịch bản hợp lệ (để chạy tiếp sau khi dừng)")
+    p.set_defaults(func=cmd_director_batch)
 
     sub.add_parser("voices", help="Liệt kê danh sách preset giọng thật của VieNeu-TTS").set_defaults(func=cmd_voices)
     sub.add_parser("styles", help="Liệt kê thể loại và phong cách vẽ").set_defaults(func=cmd_styles)

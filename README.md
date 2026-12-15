@@ -131,8 +131,10 @@ bash run.sh redo ten_bo_truyen --ch 3 --scene 12 --stage image         # vẽ l�
 bash run.sh voices                                                     # xem danh sách preset giọng thật của VieNeu-TTS
 bash run.sh sync ten_bo_truyen pull [--chapters-folder input_chapters] # kéo _state (và chương nếu có) từ Drive về pod mới
 bash run.sh sync ten_bo_truyen push                                    # đẩy _state hiện tại lên Drive
-bash run.sh director-pack ten_bo_truyen --ch 1                         # xuất prompt pack cho LLM đạo diễn ngoài (agy)
-bash run.sh director-check ten_bo_truyen --ch 1                        # kiểm tra & thống kê Chuong_0001.director.json
+bash run.sh director-pack ten_bo_truyen --ch 1                         # xuất prompt pack tinh gọn (Slim Bible + state chương trước)
+bash run.sh director-check ten_bo_truyen --ch 1                        # kiểm tra & thống kê Chuong_0001.director.json (tự lưu .state.json)
+bash run.sh director-state ten_bo_truyen --ch 1                        # trích xuất riêng Chuong_0001.state.json từ kịch bản hợp lệ
+bash run.sh director-batch ten_bo_truyen --ch 1-10 --upload --retries 1 --skip-existing  # chạy batch nhiều chương, mỗi chương 1 phiên agent mới
 bash run.sh voice ten_bo_truyen giong_moi.wav                          # đổi giọng clone (chỉ dùng khi --tts-backend omnivoice)
 bash run.sh drive ten_bo_truyen                                        # thử upload Drive
 bash run.sh analyze ten_bo_truyen                                      # nhận diện lại thể loại
@@ -140,28 +142,75 @@ bash run.sh styles                                                     # danh s�
 bash run.sh check                                                      # kiểm tra ổ container, Ollama, ComfyUI, VieNeu, model, GPU
 ```
 
-## Kịch bản đạo diễn ngoài (agy)
+## Kịch bản đạo diễn ngoài (agy — Schema v2, Slim Bible & Batch Runner)
 
-Thay vì để Ollama `qwen2.5:14b` trên pod tự chia shot (dễ gán nhầm người nói, vẽ người lạ cho suy nghĩ nội tâm hoặc lặp khung hình), bạn có thể dùng **agy / Gemini** viết sẵn kịch bản đạo diễn chuẩn `Chuong_XXXX.director.json` offline (xem chi tiết Schema v1 tại [docs/DIRECTOR_SCRIPT.md](docs/DIRECTOR_SCRIPT.md) và prompt mẫu tại [tools/agy_director_prompt.md](tools/agy_director_prompt.md)):
+Thay vì để Ollama `qwen2.5:14b` trên pod tự chia shot (dễ gán nhầm người nói, vẽ người lạ cho suy nghĩ nội tâm hoặc lặp khung hình), bạn có thể dùng **agy / Gemini** viết sẵn kịch bản đạo diễn chuẩn **Schema v2 (`schema_version: 2`, vẫn hỗ trợ đầy đủ v1)** vào `Chuong_XXXX.director.json` offline (xem chi tiết tại [docs/DIRECTOR_SCRIPT.md](docs/DIRECTOR_SCRIPT.md) và hướng dẫn agent tại [tools/agy_director_prompt.md](tools/agy_director_prompt.md)):
 
-1. **Xuất prompt pack** (gồm Story Bible JSON + văn bản chương đã làm sạch + Schema v1 + quy tắc):
+### Quy trình từng chương (thủ công)
+1. **Xuất prompt pack tinh gọn** (Slim Bible chỉ lọc nhân vật/địa điểm/đạo cụ liên quan chương + trạng thái cuối chương trước `Chuong_{N-1}.state.json` + văn bản đã làm sạch + tóm lược Schema v2 + in ước lượng token `chars/3.5`):
    ```bash
    python studio.py director-pack <ten_du_an> --ch 1
    # Tạo ra: projects/<slug>/director/Chuong_0001.prompt.md
    ```
-2. **Giao `agy` viết kịch bản JSON** theo [tools/agy_director_prompt.md](tools/agy_director_prompt.md) và `Chuong_0001.prompt.md`, lưu kết quả vào `projects/<slug>/director/Chuong_0001.director.json`.
-3. **Kiểm tra hợp lệ & xem thống kê** (đối chiếu ID Bible, khớp 100% văn bản chương, luật nội tâm/thoại/luân phiên khung hình):
+2. **Giao `agy` viết kịch bản Schema v2** theo [tools/agy_director_prompt.md](tools/agy_director_prompt.md) và `Chuong_0001.prompt.md`, lưu vào `projects/<slug>/director/Chuong_0001.director.json` (khuyến khích minified JSON).
+3. **Kiểm tra hợp lệ & tự sinh state bàn giao** (`Chuong_XXXX.state.json` tự động lưu khi đạt `[OK]`; hoặc trích riêng bằng `director-state`):
    ```bash
    python studio.py director-check <ten_du_an> --ch 1
+   python studio.py director-state <ten_du_an> --ch 1   # tùy chọn: tạo lại .state.json
    ```
+
+### Chạy hàng loạt nhiều chương với `director-batch` (mỗi chương 1 phiên độc lập)
+
+Để chạy 10 chương (hoặc hàng trăm chương) tự động trên máy cục bộ Windows/Linux mà không bị phình context, dùng `director-batch`. Với từng chương theo thứ tự tăng dần, lệnh tự động:
+1. Tạo prompt pack (`director-pack`, tự nạp `Chuong_{N-1}.state.json` của chương trước);
+2. Mở **phiên/tiến trình agent mới** chạy lệnh cấu hình tại `config/settings.yaml` (`director.agent_cmd`, mặc định `agy -p "{prompt}" --model gemini-4-neon-high --mode auto`) hoặc ghi đè bằng `--agent-cmd` (prompt dài tự truyền qua file tạm);
+3. Kiểm tra bằng `director-check`; nếu lỗi sẽ gửi danh sách lỗi cho agent sửa trực tiếp file hiện có tối đa `--retries` lần;
+4. Ghi `projects/<slug>/director/Chuong_XXXX.state.json` để bàn giao cho chương kế tiếp;
+5. Nếu có `--upload`, tự chép `Chuong_XXXX.director.json` lên Google Drive `<Series>/input/` qua `DriveSync` (rclone hoặc mount);
+6. Ghi 1 dòng thống kê (thời gian, kích thước file, token input/output ước lượng) vào `projects/<slug>/director/batch_log.csv`. Nếu một chương lỗi sau khi hết retry, batch dừng ngay để bạn xử lý rồi chạy tiếp với `--skip-existing`.
+
+#### Ví dụ chạy 10 chương liên tiếp
+```bash
+# Chạy chương 1 đến 10, tự thử lại 1 lần khi lỗi, upload lên Drive <Series>/input/ và bỏ qua chương đã xong:
+python studio.py director-batch ke_duyen --ch 1-10 --upload --retries 1 --skip-existing
+
+# Nếu dừng ở chương 6, sau khi sửa xong chỉ cần chạy lại đúng lệnh trên (chương 1–5 tự bỏ qua):
+python studio.py director-batch ke_duyen --ch 1-10 --upload --retries 1 --skip-existing
+
+# Tùy chỉnh lệnh agent riêng (hỗ trợ các biến {prompt}, {pack_file}, {output_file}, {rules_file}, {prompt_file}, {chapter}):
+python studio.py director-batch ke_duyen --ch 1-10 --agent-cmd 'agy -p "{prompt}" --model gemini-4-neon-high --mode auto'
+```
+
+#### Công thức ước lượng token & chi phí (v1 vs v2)
+
+Hệ thống ước lượng token từ số ký tự UTF-8 tiếng Việt/Anh trộn theo công thức chuẩn:
+```text
+input_tokens_est  ≈ input_chars  / 3.5
+output_tokens_est ≈ output_chars / 3.5
+
+Chi phí mỗi chương ($) = (input_tokens_est / 1_000_000) * giá_input_1M
+                       + (output_tokens_est / 1_000_000) * giá_output_1M
+
+Chi phí N chương ($)   = N * Chi phí mỗi chương  (vd: N = 10 hoặc N = 1000)
+```
+
+| Chỉ số ước lượng / chương | Schema v1 (full Bible + `image_prompt_en`) | Schema v2 + Slim Bible + minified JSON | Mức tiết kiệm |
+|---|---|---|---|
+| Output JSON / chương | ~440,000 ký tự (~125,000 output tokens) | ~240,000–285,000 ký tự (~69,000–81,000 output tokens) | **~35–45% output tokens** |
+| Story Bible trong pack (50+ nhân vật) | ~45,000+ ký tự (~13,000+ input tokens) | ~2,500–5,000 ký tự (~700–1,400 input tokens) | **~90% Bible input tokens** |
+| Bàn giao liên chương (`state.json`) | Không có / tóm tắt thủ công | ~3,500–6,000 ký tự (~1,000–1,700 input tokens) | Giữ trọn liên tục trang phục/vị trí/bối cảnh |
+
+> Thực tế sau mỗi batch, mở `projects/<slug>/director/batch_log.csv` để xem chính xác `input_tokens_est` và `output_tokens_est` từng chương rồi nhân với đơn giá model bạn dùng.
+
+### Đưa lên RunPod / Colab
 4. **Đặt file kịch bản** vào một trong hai nơi:
    - `projects/<slug>/director/Chuong_0001.director.json` *(ưu tiên)*, **hoặc**
-   - Thư mục `input/` của bộ truyện trên Google Drive (ngay cạnh `Chuong_0001.txt` — `pull_chapters` tự động kéo cả `*.director.json`).
+   - Thư mục `input/` của bộ truyện trên Google Drive (ngay cạnh `Chuong_0001.txt` — `pull_chapters` tự động kéo cả `*.director.json`, hoặc đẩy tự động bằng `director-batch --upload`).
 5. **Chạy trên RunPod / Colab như bình thường:**
    ```bash
    bash run.sh run <ten_du_an> --chapters 1              # hoặc thêm --max-scenes 3 để chạy pilot
    ```
-   Khi thấy kịch bản hợp lệ, pipeline tự bỏ qua Ollama, ghi log `[Đạo diễn] Dùng kịch bản đạo diễn ngoài: <file>`, giữ nguyên đường ống `compile()` (style `donghua_3d`, refs casting, negative, giữ nam tính), lấy thời lượng shot theo audio TTS thực tế và tự cập nhật cache khi file kịch bản thay đổi. Nếu kịch bản lỗi, pipeline báo lỗi chi tiết và lùi về Ollama (đặt `director.external_required: true` trong `config/settings.yaml` nếu muốn bắt buộc dùng kịch bản ngoài).
+   Khi thấy kịch bản hợp lệ (cả v1 lẫn v2), pipeline tự bỏ qua Ollama, ghi log `[Đạo diễn] Dùng kịch bản đạo diễn ngoài: <file>`, giữ nguyên đường ống `compile()` (style `donghua_3d`, refs casting, negative, giữ nam tính), lấy thời lượng shot theo audio TTS thực tế và tự cập nhật cache khi file kịch bản thay đổi. Nếu kịch bản lỗi, pipeline báo lỗi chi tiết và lùi về Ollama (đặt `director.external_required: true` trong `config/settings.yaml` nếu muốn bắt buộc dùng kịch bản ngoài).
 
 ## Cấu trúc thư mục
 

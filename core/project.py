@@ -298,6 +298,15 @@ class Project:
     def director_script_path(self, chapter: int) -> str:
         return os.path.join(self.director_dir, f"Chuong_{int(chapter):04d}.director.json")
 
+    def director_state_path(self, chapter: int) -> str:
+        return os.path.join(self.director_dir, f"Chuong_{int(chapter):04d}.state.json")
+
+    def director_pack_path(self, chapter: int) -> str:
+        return os.path.join(self.director_dir, f"Chuong_{int(chapter):04d}.prompt.md")
+
+    def director_batch_log_path(self) -> str:
+        return os.path.join(self.director_dir, "batch_log.csv")
+
     def find_director_script(self, chapter: int, chapter_path: Optional[str] = None) -> Optional[str]:
         """Tìm kịch bản đạo diễn ngoài theo thứ tự:
         1) projects/<slug>/director/Chuong_XXXX.director.json
