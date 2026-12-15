@@ -11,7 +11,7 @@ Biến chương truyện chữ tiếng Việt (tiên hiệp, tu tiên, trọng s
 Chạy hoàn toàn bằng terminal trên **RunPod** hoặc qua Notebook trên **Google Colab Pro** (xem [docs/HUONG_DAN_COLAB.md](docs/HUONG_DAN_COLAB.md) và [colab/AI_Video_Studio_Colab.ipynb](colab/AI_Video_Studio_Colab.ipynb)).
 
 ### Tối ưu tốc độ & đa dạng khung hình
-- **Wan 2.2 14B LightX2V 4 bước (`split_step: 2`, `shift: 5.0`)** kết hợp dynamic frames theo độ dài shot, **SageAttention + `--fast fp8_matrix_mult`** (tự bật khi cài được `sageattention` trên GPU compute capability ≥ 8.9).
+- **Wan 2.2 14B LightX2V 4 bước (`split_step: 2`, `shift: 5.0`)** kết hợp dynamic frames theo độ dài shot, **`--fast fp8_matrix_mult`** (SageAttention toàn cục tắt vì Qwen-Image ra ảnh đen) (tự bật khi cài được `sageattention` trên GPU compute capability ≥ 8.9).
 - **Keyframe `1344×768`** cho shot cảnh (giữ nguyên `1664×928` cho chân dung casting), **QA chỉ chạy trên shot có nhân vật (`qa.characters_only: true`, `max_rounds: 1`)** và không unload ComfyUI trên GPU ≥ 80 GB.
 - **Gộp shot dẫn truyện ngắn `< 2.5s`** cùng nhân vật & bối cảnh (shot thoại giữ riêng từng dòng), tùy chọn **Ken Burns cho shot thiết lập không nhân vật (`motion.still_establishing: true`)**, và **luân phiên cỡ cảnh / góc máy / chuyển động camera** sau LLM (không bao giờ lặp 3 shot liên tiếp giống nhau).
 - **Hỗ trợ Google Colab Pro:** `upload.backend: auto|rclone|mount`, tự động checkpoint `work/chXXXX` mỗi 5 ảnh/shot lên `<Series>/_checkpoint/chXXXX/` để resume khi đứt phiên, và `INSTALL_PROFILE=minimal` bỏ model dự phòng để vừa ổ đĩa Colab.

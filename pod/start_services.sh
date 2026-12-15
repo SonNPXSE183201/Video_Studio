@@ -6,8 +6,8 @@
 #   --only ollama|comfyui     Chỉ khởi động một dịch vụ
 #   COMFY_EXTRA_ARGS="..."    Ghi đè tham số thêm cho ComfyUI (đặt "" để không truyền cờ tăng tốc).
 #                             Mặc định khi bỏ trống (unset): tự bật
-#                             "--use-sage-attention --fast fp8_matrix_mult"
-#                             chỉ khi import được sageattention VÀ GPU compute capability >= 8.9.
+#                             "--fast fp8_matrix_mult" (GPU compute capability >= 8.9).
+#                             KHÔNG bật --use-sage-attention toàn cục: Qwen-Image ra ảnh đen (đo 15/12/2026).
 #   COMFY_LISTEN              Mặc định 127.0.0.1 trên Colab, 0.0.0.0 trên RunPod
 #   COMFY_PORT                Mặc định 8188
 #   RESTART_OLLAMA=1          Khởi động lại Ollama do script quản lý nếu đang chạy
@@ -135,12 +135,11 @@ detect_comfy_extra_args() {
   [[ -x "${py}" ]] || return 0
   "${py}" - <<'PY' 2>/dev/null || true
 try:
-    import sageattention  # noqa: F401
     import torch
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability(0)
         if (major, minor) >= (8, 9):
-            print("--use-sage-attention --fast fp8_matrix_mult", end="")
+            print("--fast fp8_matrix_mult", end="")
 except Exception:
     pass
 PY
