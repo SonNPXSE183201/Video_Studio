@@ -820,8 +820,8 @@ def _build_chunks_for_shot(
                 }
             )
 
+        is_last_local_para = local_p_idx == len(shot_paras) - 1
         if para_chunks:
-            is_last_local_para = local_p_idx == len(shot_paras) - 1
             if (not is_last_local_para) or ends_paragraph or is_title or is_dlg_shot:
                 boundary = pause_table["paragraph"]
                 if is_dlg_shot:
