@@ -10,8 +10,13 @@
 #   hf.tar         cache Hugging Face (VieNeu, MOSS tokenizer, Whisper)
 #   ollama.tar     model Ollama (LLM/VLM)
 #   models/...     model ComfyUI từng file (Wan 2.2, Qwen-Image, S2V, LoRA...)
+#   slow/...      chỉ các file tải CHẬM từ nguồn gốc (mặc định)
+#
+# Đo thực tế (RTX 6000 Ada, 12/2026): Hugging Face 90-120 MB/s; Drive qua client_id dùng chung
+# của rclone < 6 MB/s và hay bị rateLimitExceeded -> mặc định CHỈ cache file nguồn chậm
+# (vd goofyai/3d_render_style_xl 1.8 MB/s). Có client_id Google riêng thì đo lại rồi bật thêm mục.
 # Biến:
-#   CACHE_ITEMS="env hf ollama models"   chọn mục (mặc định: tất cả)
+#   CACHE_ITEMS="slow"                    chọn mục: slow env hf ollama models
 #   CACHE_MODELS_FROM_DRIVE=1            0 = model ComfyUI tải từ Hugging Face (khi HF nhanh hơn Drive)
 set -Eeuo pipefail
 
@@ -20,7 +25,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LOCAL="${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}"
 VIENEU_VENV="${VIENEU_VENV:-/opt/vieneu-venv}"
-ITEMS="${CACHE_ITEMS:-env hf ollama models}"
+ITEMS="${CACHE_ITEMS:-slow}"
+SLOW_FILES="${CACHE_SLOW_FILES:-loras/3d_render_style_xl.safetensors}"
 MODELS_FROM_DRIVE="${CACHE_MODELS_FROM_DRIVE:-1}"
 TMP="${CACHE_TMP:-/root/.drive_cache_tmp}"
 
@@ -97,6 +103,14 @@ pull_tar() {  # $1 tên
 
 case "${ACTION}" in
   push)
+    if has_item slow; then
+      src="$(comfy_models_src)"
+      for rel in ${SLOW_FILES}; do
+        [[ -n "${src}" && -f "${src}/${rel}" ]] || continue
+        echo "[drive_cache] Đẩy file nguồn chậm ${rel}"
+        "${R[@]}" copyto "${src}/${rel}" "${REMOTE}/slow/${rel}" || true
+      done
+    fi
     has_item env && push_tar env "${LOCAL}/venvs" "${LOCAL}/ComfyUI" "${LOCAL}/ollama" "${VIENEU_VENV}"
     has_item hf && push_tar hf "${LOCAL}/cache/huggingface"
     has_item ollama && push_tar ollama "${LOCAL}/models/ollama"
@@ -113,6 +127,15 @@ case "${ACTION}" in
     ;;
   pull)
     pids=()
+    if has_item slow; then
+      dst="${COMFY_MODELS_DIR:-${LOCAL}/models/comfyui}"
+      for rel in ${SLOW_FILES}; do
+        [[ -f "${dst}/${rel}" ]] && continue
+        mkdir -p "$(dirname "${dst}/${rel}")"
+        ( timeout 900 "${R[@]}" copyto "${REMOTE}/slow/${rel}" "${dst}/${rel}" 2>/dev/null \
+            && echo "[drive_cache] Đã kéo ${rel} từ Drive" || rm -f "${dst}/${rel}" ) & pids+=($!)
+      done
+    fi
     has_item env && { pull_tar env & pids+=($!); }
     has_item hf && { pull_tar hf & pids+=($!); }
     has_item ollama && { pull_tar ollama & pids+=($!); }

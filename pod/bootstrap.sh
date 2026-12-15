@@ -66,6 +66,7 @@ if ! has_mounted_volume && [[ "${DRIVE_CACHE:-1}" == "1" ]]; then
   for c in /workspace/rclone.conf /root/.config/rclone/rclone.conf; do
     [[ -f "${c}" && ! -f "${CODE_DIR}/rclone.conf" ]] && cp "${c}" "${CODE_DIR}/rclone.conf"
   done
+  command -v rclone >/dev/null 2>&1 || (curl -fsSL https://rclone.org/install.sh | bash >/dev/null 2>&1) || true
   echo "[INFO] Kéo cache cài đặt/model từ Google Drive..."
   bash pod/drive_cache.sh pull 2>&1 | tee -a "${LOG}" || true
 fi

@@ -123,6 +123,31 @@ Dự án truyện (root_folder_id = 1zhjUmFAQ8lqrx_0pgXdAG_45G7kssl7i)/
   - Bỏ qua sync khi test offline: thêm `--no-state-sync` vào lệnh `run` hoặc `redo`.
 - **`.done`:** tập đã lên Drive thì các chương của tập được đánh dấu `.done`, xóa ảnh/clip/audio/video trung gian (~1 GB/chương), và đẩy `.done` lên `_state/`. Muốn làm lại: `--force done`.
 
+### Cache cài đặt/model trên Drive (`AI_Video_Studio/_cache/`) — đã đo thực tế
+
+| Nguồn | Tốc độ đo trên pod RTX 6000 Ada (12/2026) |
+|---|---|
+| Hugging Face (Wan 2.2, Qwen-Image, S2V…) | **90–120 MB/s** |
+| Hugging Face repo `goofyai/3d_render_style_xl` | 1.8 MB/s (810 MB ≈ 7.5 phút) |
+| Google Drive qua client_id **dùng chung** của rclone | **< 6 MB/s**, hay bị `rateLimitExceeded` |
+
+Vì vậy mặc định **chỉ cache file tải chậm từ nguồn gốc** (`CACHE_ITEMS=slow`); model lớn vẫn tải song song từ Hugging Face (nhanh và rẻ nhất). `bootstrap.sh` tự `drive_cache.sh pull` trên pod chỉ có container disk.
+
+```bash
+bash pod/drive_cache.sh status          # xem cache trên Drive
+bash pod/drive_cache.sh push            # đẩy file nguồn chậm lên Drive (làm 1 lần)
+CACHE_ITEMS="env hf ollama models" bash pod/drive_cache.sh push   # đẩy hết (chỉ nên khi Drive nhanh)
+```
+
+Thời gian bật pod mới (container disk 250 GB): cài thư viện + ComfyUI + VieNeu ≈ 5–8 phút, tải ~150 GB model ≈ 20–25 phút → **≈ 30 phút ≈ $0.40** (RTX 6000 Ada $0.77/giờ). Pod đã có model (chạy lại setup): ≈ 4–5 phút.
+
+**Nên tạo client_id Google Drive riêng cho rclone** (client dùng chung đang bị Google siết và sẽ ngừng trong 2026):
+1. Vào https://console.cloud.google.com → tạo project → *APIs & Services* → bật **Google Drive API**.
+2. *OAuth consent screen*: External, thêm email của bạn vào *Test users* (hoặc Publish app).
+3. *Credentials* → *Create credentials* → *OAuth client ID* → loại **Desktop app** → lấy *Client ID* và *Client secret*.
+4. Trên máy tính: `rclone config` → sửa remote `gdrive` → nhập client_id/client_secret → đăng nhập lại → chép `rclone.conf` mới lên pod (`/workspace/rclone.conf`).
+5. Đo lại: `CACHE_ITEMS="env" bash pod/drive_cache.sh push` rồi `pull` trên pod mới; nếu Drive ≥ 80 MB/s thì bật thêm `env hf ollama`.
+
 ## 6. Làm video: Phong cách 3D Donghua, VieNeu & Chế độ Pilot
 
 ### Bước 1: Tạo dự án hoặc kéo từ Drive
