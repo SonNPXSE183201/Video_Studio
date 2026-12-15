@@ -126,11 +126,11 @@ class MotionGenerator:
     def _wan14b(self, image_name: str, prompt: str, negative: str, seed: int, frames: Optional[int] = None) -> Dict[str, Any]:
         s = self._section("wan22_14b")
         d = self._dims("wan22_14b", frames=frames)
-        steps = int(s.get("steps", 6))
+        steps = int(s.get("steps", 4))
         split = int(s.get("split_step", steps // 2))
         high_strength = float(s.get("high_noise_lora_strength", 1.0))
         low_strength = float(s.get("low_noise_lora_strength", 1.0))
-        shift = float(s.get("shift", 8.0))
+        shift = float(s.get("shift", 5.0))
         graph = self._common(image_name, prompt, negative, {"vae": s.get("vae", "wan_2.1_vae.safetensors"), **s})
         graph.update(
             {

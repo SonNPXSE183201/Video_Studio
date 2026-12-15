@@ -26,8 +26,38 @@ ANTI_DUPLICATE_NEGATIVE = "duplicate person, twins, clone, same face twice"
 
 
 class SceneDirector:
-    VERSION = 8
-    VALID_SHOTS = {"close_up", "medium_shot", "wide_shot", "action_shot", "over_shoulder", "insert"}
+    VERSION = 9
+    VALID_SHOTS = {
+        "establishing_wide",
+        "close_up",
+        "medium_shot",
+        "wide_shot",
+        "action_shot",
+        "over_shoulder",
+        "over_shoulder_reaction",
+        "insert",
+        "low_angle",
+        "high_angle",
+        "profile_shot",
+        "three_quarter",
+    }
+    VALID_ANGLES = {"eye_level", "three_quarter", "low_angle", "high_angle", "profile"}
+    CAMERA_ANGLES: Tuple[str, ...] = ("three_quarter", "low_angle", "high_angle", "profile", "eye_level")
+    DIALOGUE_ANGLES: Tuple[str, ...] = ("three_quarter", "eye_level", "low_angle", "high_angle")
+    CAMERA_MOVES: Tuple[str, ...] = (
+        "slow cinematic push-in",
+        "smooth lateral tracking pan",
+        "subtle orbital arc around subject",
+        "gentle crane tilt upward",
+        "controlled pull-back revealing depth",
+        "steady handheld follow",
+    )
+    POSE_VARIATIONS: Tuple[str, ...] = (
+        "shifting weight forward with alert posture",
+        "turning torso three-quarter with decisive hand gesture",
+        "tilting head slightly with focused poised stance",
+        "stepping sideways as robes and sleeves sweep smoothly",
+    )
     VALID_POPULATIONS = {"none", "single", "pair", "group", "crowd"}
     VALID_TIMES = {"day", "night", "dawn", "dusk", "indoor"}
 
@@ -57,7 +87,7 @@ class SceneDirector:
         self.batch_size = max(1, int(cfg.get("batch_size", 6)))
         self.max_visible = max(1, int(cfg.get("max_visible_characters", 2)))
         self.allow_crowds = bool(cfg.get("allow_crowds", False))
-        self.shot_min_sec = float(cfg.get("shot_min_seconds", 2.0))
+        self.shot_min_sec = float(cfg.get("shot_min_seconds", 2.5))
         self.shot_target_sec = float(cfg.get("shot_target_seconds", 4.0))
         self.shot_max_sec = float(cfg.get("shot_max_seconds", 5.0))
         self.enable_reaction_shots = bool(cfg.get("enable_reaction_shots", True))
@@ -324,8 +354,10 @@ class SceneDirector:
             "2. DIALOGUE shots (shot_role=dialogue): frame the SPEAKER alone (population_mode=single, visible_character_ids=[speaker_id], "
             "shot_type=medium_shot or close_up) so lip-sync matches the speaker's face. Set speaker_id to the validated bible character speaking, "
             "and optionally set listener_id + add_reaction_shot=true if a listener reacts.\n"
-            "3. NARRATION shots (shot_role=narration): use action_shot, medium_shot, insert, wide_shot, or close_up that literally depicts the sentence "
-            "(action, props, location shift, or character reaction). Never produce a static posing portrait.\n"
+            "3. NARRATION shots (shot_role=narration): alternate framing across establishing_wide, wide_shot, medium_shot, close_up, over_shoulder, "
+            "action_shot, insert, low_angle, high_angle, profile_shot, or three_quarter to literally depict the sentence. Never produce a static posing portrait.\n"
+            "3b. SHOT VARIETY: alternate framing within every scene (e.g. establishing_wide -> medium_shot -> close_up on speaker -> over_shoulder_reaction -> insert of a prop). "
+            "NEVER give 3 consecutive shots the same shot_type + same character + same pose. Vary camera_angle (low_angle, high_angle, profile, three_quarter, eye_level) and camera_motion_en.\n"
             "4. CONTINUITY: carry the EXACT same location_id, time_of_day, and each character's bible outfit from the previous shot unless the text explicitly changes them. "
             "Record continuity_notes_en explicitly.\n"
             "5. FRAMING & PLACEMENT: specify left/right positions and facing/eyeline in positions_en/eyeline_en. "
@@ -521,7 +553,8 @@ class SceneDirector:
             '"action_en":"vivid start->end physical action with action verbs","expression_en":"specific facial expression",'
             '"location_id":"bible id or empty","location_en":"visible environment",'
             '"time_of_day":"day|night|dawn|dusk|indoor","mood_en":"lighting mood",'
-            '"shot_type":"close_up|medium_shot|wide_shot|action_shot|over_shoulder|insert",'
+            '"shot_type":"establishing_wide|close_up|medium_shot|wide_shot|action_shot|over_shoulder|over_shoulder_reaction|insert|low_angle|high_angle|profile_shot|three_quarter",'
+            '"camera_angle":"eye_level|three_quarter|low_angle|high_angle|profile",'
             '"continuity_notes_en":"carried characters/outfits/location/time from previous shot",'
             '"action_beats_en":["concrete start->end movement 1","movement 2"],'
             '"motion_en":"energetic physical/cloth/environment dynamics (never generic breathing)",'
@@ -610,7 +643,7 @@ class SceneDirector:
 
         results: List[Dict[str, Any]] = []
         for scene in scenes:
-            scene_shots = by_scene.get(int(scene["index"]), [])
+            scene_shots = self.enforce_shot_variety(by_scene.get(int(scene["index"]), []))
             primary_meta = dict(scene_shots[0]["meta"]) if scene_shots else {}
             results.append({**scene, "meta": primary_meta, "shots": scene_shots})
         self._save_chapter_summary(results, chapter)
@@ -785,6 +818,12 @@ class SceneDirector:
                 c_parts.append("; ".join(kept_outfits))
             continuity_notes = ", ".join(c_parts)
 
+        camera_angle = str(ai.get("camera_angle") or "").strip().lower()
+        if camera_angle not in self.VALID_ANGLES:
+            camera_angle = "three_quarter" if shot_role == "dialogue" else "eye_level"
+        if shot_role == "dialogue" and speaker and camera_angle == "profile":
+            camera_angle = "three_quarter"
+
         return {
             "visual_type": visual_type or ("dialogue" if shot_role == "dialogue" else "story_moment"),
             "shot_role": shot_role,
@@ -812,6 +851,7 @@ class SceneDirector:
             "mood_en": mood_en,
             "shot_type": shot_type,
             "shot_size": shot_type,
+            "camera_angle": camera_angle,
             "continuity_notes_en": continuity_notes,
             "motion_en": str(ai.get("motion_en") or "").strip(),
             "camera_motion_en": str(ai.get("camera_motion_en") or "").strip(),
@@ -819,7 +859,220 @@ class SceneDirector:
             "action_beats_en": beats[:4],
         }
 
-    # ------------------------------------------------- timeline alignment & splitting
+    # ------------------------------------------------- timeline alignment, merging & variety
+    @staticmethod
+    def _is_mergeable_narration(shot: Dict[str, Any]) -> bool:
+        meta = shot.get("meta") or {}
+        role = str(meta.get("shot_role") or shot.get("shot_role") or "narration").strip().lower()
+        if role != "narration":
+            return False
+        if meta.get("speaker_id") or shot.get("speaker_id"):
+            return False
+        return True
+
+    @staticmethod
+    def _merge_key(shot: Dict[str, Any]) -> Tuple[Tuple[str, ...], str, str]:
+        meta = shot.get("meta") or {}
+        chars = tuple(sorted(str(c) for c in (meta.get("visible_character_ids") or []) if c))
+        loc = str(meta.get("location_id") or meta.get("location_en") or "").strip().casefold()
+        tod = str(meta.get("time_of_day") or "").strip().casefold()
+        return (chars, loc, tod)
+
+    @staticmethod
+    def _merge_into(prev: Dict[str, Any], cur: Dict[str, Any]) -> None:
+        prev["chunk_ids"] = list(prev.get("chunk_ids") or []) + list(cur.get("chunk_ids") or [])
+        prev["audio_chunks"] = list(prev.get("audio_chunks") or []) + list(cur.get("audio_chunks") or [])
+        prev["text"] = " ".join(p for p in (str(prev.get("text") or "").strip(), str(cur.get("text") or "").strip()) if p)
+        if "start_ms" in prev and "end_ms" in cur:
+            prev["end_ms"] = int(cur["end_ms"])
+            prev["duration"] = max(0.6, (int(prev["end_ms"]) - int(prev["start_ms"])) / 1000.0)
+        else:
+            prev["duration"] = round(float(prev.get("duration") or 0.0) + float(cur.get("duration") or 0.0), 3)
+        if "estimated_sec" in prev or "estimated_sec" in cur:
+            prev["estimated_sec"] = round(float(prev.get("estimated_sec") or 0.0) + float(cur.get("estimated_sec") or 0.0), 2)
+
+        pm = dict(prev.get("meta") or {})
+        cm = dict(cur.get("meta") or {})
+        beats = list(pm.get("action_beats_en") or [])
+        if not beats and pm.get("action_en"):
+            beats.append(str(pm["action_en"]))
+        for b in cm.get("action_beats_en") or ([cm["action_en"]] if cm.get("action_en") else []):
+            if b and b not in beats:
+                beats.append(str(b))
+        pm["action_beats_en"] = beats[:4]
+        if cm.get("action_end_en"):
+            pm["action_end_en"] = cm["action_end_en"]
+        if cm.get("action_en") and not pm.get("action_en"):
+            pm["action_en"] = cm["action_en"]
+        if cm.get("props_en"):
+            existing_props = str(pm.get("props_en") or "").strip()
+            add_props = str(cm["props_en"]).strip()
+            if add_props and add_props.casefold() not in existing_props.casefold():
+                pm["props_en"] = f"{existing_props}, {add_props}".strip(", ")
+        pm["motion_priority"] = max(int(pm.get("motion_priority", 1)), int(cm.get("motion_priority", 1)))
+        prev["meta"] = pm
+
+    @classmethod
+    def merge_short_narration_shots(
+        cls,
+        shots: List[Dict[str, Any]],
+        min_sec: float = 2.5,
+        max_sec: float = 5.0,
+    ) -> List[Dict[str, Any]]:
+        """Gộp các shot dẫn truyện liên tiếp ngắn hơn `min_sec` nếu cùng nhân vật hiển thị và địa điểm.
+        Shot thoại luôn giữ nguyên từng dòng thoại.
+        """
+        if len(shots) < 2:
+            return list(shots)
+        merged: List[Dict[str, Any]] = []
+        for raw in shots:
+            cur = copy.deepcopy(raw)
+            if merged:
+                prev = merged[-1]
+                if (
+                    cls._is_mergeable_narration(prev)
+                    and cls._is_mergeable_narration(cur)
+                    and cls._merge_key(prev) == cls._merge_key(cur)
+                ):
+                    prev_dur = float(prev.get("duration") or prev.get("estimated_sec") or 0.0)
+                    cur_dur = float(cur.get("duration") or cur.get("estimated_sec") or 0.0)
+                    if (prev_dur < min_sec or cur_dur < min_sec) and (prev_dur + cur_dur) <= max_sec + 1e-6:
+                        cls._merge_into(prev, cur)
+                        continue
+            merged.append(cur)
+        return merged
+
+    @classmethod
+    def enforce_shot_variety(cls, shots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Ép luân phiên góc máy / cỡ cảnh / chuyển động camera sau LLM:
+        không bao giờ để 3 shot liên tiếp lặp cùng shot_type + cùng nhân vật + cùng tư thế.
+        """
+        if not shots:
+            return []
+        history: List[Dict[str, Any]] = []
+        for idx, shot in enumerate(shots):
+            meta = dict(shot.get("meta") or {})
+            sc_idx = int(shot.get("scene_index", idx + 1))
+            role = str(meta.get("shot_role") or shot.get("shot_role") or "narration").strip().lower()
+            pop = str(meta.get("population_mode") or "none").strip().lower()
+            speaker = meta.get("speaker_id") or shot.get("speaker_id")
+            chars_key = tuple(sorted(str(c) for c in (meta.get("visible_character_ids") or []) if c))
+            pose_key = str(
+                meta.get("action_start_en") or meta.get("action_en") or meta.get("subject_en") or ""
+            ).strip().casefold()[:60]
+            stype = str(meta.get("shot_type") or "medium_shot").strip().lower()
+            if stype not in cls.VALID_SHOTS:
+                stype = "medium_shot"
+
+            if role == "dialogue" and speaker:
+                pool = ["medium_shot", "close_up"]
+                angle_pool = list(cls.DIALOGUE_ANGLES)
+                if stype not in pool:
+                    stype = "medium_shot"
+            elif role == "reaction":
+                pool = ["over_shoulder_reaction", "close_up", "medium_shot", "three_quarter"]
+                angle_pool = list(cls.CAMERA_ANGLES)
+            elif pop == "none":
+                pool = ["establishing_wide", "wide_shot", "insert", "close_up"]
+                angle_pool = list(cls.CAMERA_ANGLES)
+            else:
+                if meta.get("props_en"):
+                    pool = [
+                        "establishing_wide", "medium_shot", "close_up", "over_shoulder",
+                        "insert", "action_shot", "low_angle", "high_angle", "profile_shot", "three_quarter",
+                    ]
+                else:
+                    pool = [
+                        "establishing_wide", "medium_shot", "close_up", "over_shoulder",
+                        "action_shot", "three_quarter", "low_angle", "high_angle", "profile_shot",
+                    ]
+                angle_pool = list(cls.CAMERA_ANGLES)
+
+            p1 = history[-1] if len(history) >= 1 else None
+            p2 = history[-2] if len(history) >= 2 else None
+
+            same_type_2 = bool(p1 and p2 and p1["stype"] == stype and p2["stype"] == stype)
+            same_char_2 = bool(p1 and p2 and p1["chars"] == chars_key and p2["chars"] == chars_key)
+            same_pose_2 = bool(p1 and p2 and pose_key and p1["pose"] == pose_key and p2["pose"] == pose_key)
+            same_full_prev = bool(
+                p1 and p1["scene"] == sc_idx and p1["stype"] == stype
+                and p1["chars"] == chars_key and pose_key and p1["pose"] == pose_key
+            )
+
+            # Luôn phá vỡ chuỗi 3 shot trùng shot_type, hoặc 2 shot liên tiếp trong cùng cảnh trùng cả shot_type + nhân vật + tư thế.
+            if same_type_2 or same_full_prev:
+                avoid = {p1["stype"]} if p1 else set()
+                if p2 and len(pool) > 2:
+                    avoid.add(p2["stype"])
+                start_pos = (pool.index(stype) + 1) if stype in pool else (idx % len(pool))
+                rotated = None
+                for offset in range(len(pool)):
+                    cand = pool[(start_pos + offset) % len(pool)]
+                    if cand not in avoid:
+                        rotated = cand
+                        break
+                if rotated:
+                    stype = rotated
+
+            if (same_char_2 and same_pose_2) or same_full_prev:
+                pose_cue = cls.POSE_VARIATIONS[idx % len(cls.POSE_VARIATIONS)]
+                if pose_cue.casefold() not in str(meta.get("action_start_en") or "").casefold():
+                    meta["action_start_en"] = (
+                        f"{meta['action_start_en']}, {pose_cue}" if meta.get("action_start_en") else pose_cue
+                    )
+                if pose_cue.casefold() not in str(meta.get("positions_en") or "").casefold():
+                    meta["positions_en"] = (
+                        f"{meta['positions_en']}; {pose_cue}" if meta.get("positions_en") else pose_cue
+                    )
+                pose_key = str(meta.get("action_start_en") or "").strip().casefold()[:60]
+
+            # Luân phiên góc máy (low_angle, high_angle, profile, three_quarter, eye_level).
+            angle = str(meta.get("camera_angle") or "").strip().lower()
+            prev_angle = p1["angle"] if p1 else ""
+            prev2_angle = p2["angle"] if p2 else ""
+            if angle not in angle_pool or (p1 and angle == prev_angle and (p1["scene"] == sc_idx or angle == prev2_angle)):
+                avoid_angles = {prev_angle} if prev_angle else set()
+                if prev2_angle and len(angle_pool) > 2:
+                    avoid_angles.add(prev2_angle)
+                start_a = (angle_pool.index(angle) + 1) if angle in angle_pool else (idx % len(angle_pool))
+                for offset in range(len(angle_pool)):
+                    cand_a = angle_pool[(start_a + offset) % len(angle_pool)]
+                    if cand_a not in avoid_angles:
+                        angle = cand_a
+                        break
+
+            # Luân phiên chuyển động camera.
+            cam_move = str(meta.get("camera_motion_en") or "").strip()
+            prev_move = p1["cam_move"] if p1 else ""
+            prev2_move = p2["cam_move"] if p2 else ""
+            if not cam_move or (
+                p1 and cam_move.casefold() == prev_move.casefold()
+                and (p1["scene"] == sc_idx or cam_move.casefold() == prev2_move.casefold())
+            ):
+                avoid_moves = {prev_move.casefold()} if prev_move else set()
+                if prev2_move:
+                    avoid_moves.add(prev2_move.casefold())
+                for offset in range(len(cls.CAMERA_MOVES)):
+                    cand_m = cls.CAMERA_MOVES[(idx + offset) % len(cls.CAMERA_MOVES)]
+                    if cand_m.casefold() not in avoid_moves:
+                        cam_move = cand_m
+                        break
+
+            meta["shot_type"] = stype
+            meta["shot_size"] = stype
+            meta["camera_angle"] = angle
+            meta["camera_motion_en"] = cam_move
+            shot["meta"] = meta
+            history.append({
+                "scene": sc_idx,
+                "stype": stype,
+                "chars": chars_key,
+                "pose": pose_key,
+                "angle": angle,
+                "cam_move": cam_move,
+            })
+        return shots
+
     @staticmethod
     def flatten_shots(directed_scenes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Trải phẳng danh sách cảnh thành danh sách shot (hỗ trợ cả dữ liệu cảnh cũ chưa có trường shots)."""
@@ -911,12 +1164,24 @@ class SceneDirector:
                 raw_starts[i] = raw_starts[i - 1] if i else 0
         raw_starts[0] = 0
 
-        aligned: List[Dict[str, Any]] = []
+        timed: List[Dict[str, Any]] = []
         for i, sh in enumerate(shots):
             s_ms = int(raw_starts[i] or 0)
             e_ms = int(raw_starts[i + 1]) if i + 1 < len(shots) else total_ms
             if e_ms <= s_ms:
                 e_ms = s_ms + 600
+            sh["start_ms"] = s_ms
+            sh["end_ms"] = e_ms
+            sh["duration"] = max(0.6, (e_ms - s_ms) / 1000.0)
+            timed.append(sh)
+
+        # Gộp các shot dẫn truyện liên tiếp ngắn hơn shot_min_seconds nếu cùng nhân vật & địa điểm (thoại giữ nguyên từng dòng).
+        timed = self.merge_short_narration_shots(timed, min_sec=self.shot_min_sec, max_sec=limit_sec)
+
+        aligned: List[Dict[str, Any]] = []
+        for sh in timed:
+            s_ms = int(sh["start_ms"])
+            e_ms = int(sh["end_ms"])
             dur = (e_ms - s_ms) / 1000.0
             meta = sh.get("meta") or {}
             speaker = meta.get("speaker_id")
@@ -988,7 +1253,8 @@ class SceneDirector:
                 sub["sub_total"] = len(spans)
                 aligned.append(sub)
 
-        # Đánh lại số thứ tự shot liên tục toàn chương và trong từng cảnh.
+        # Ép đa dạng góc máy / cỡ cảnh sau gộp & tách shot, rồi đánh lại số thứ tự liên tục.
+        aligned = self.enforce_shot_variety(aligned)
         per_scene: Dict[int, int] = {}
         for idx, sh in enumerate(aligned, start=1):
             sc_idx = int(sh.get("scene_index", idx))
@@ -1240,6 +1506,11 @@ class SceneDirector:
                 parts.append(resolved_refs["pair_ref_cue"])
             if framing:
                 parts.append(framing)
+            angle_key = str(meta.get("camera_angle") or "").strip().lower()
+            angle_phrase = (self.style.get("camera_angles") or {}).get(angle_key, "")
+            if angle_phrase and angle_key not in str(meta.get("shot_type", "")).lower():
+                if angle_phrase.casefold() not in framing.casefold():
+                    parts.append(angle_phrase)
             parts.append(self._population_phrase(meta.get("population_mode", "none"), ids))
             subject = meta.get("subject_en") or "a cinematic moment from the story"
             parts.append(subject)

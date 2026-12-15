@@ -597,14 +597,14 @@ class ShotSplittingAndMotionTests(unittest.TestCase):
         self.assertIn("bamboo rod", compiled[0]["motion_prompt"].lower())
 
     def test_wan_motion_settings_tuned_and_dynamic_frames(self):
-        """Kiểm tra cấu hình Wan 2.2 đã tinh chỉnh (6 steps, shift 8.0, low LoRA 0.85, dynamic frames, reanchor mặc định)."""
+        """Kiểm tra cấu hình Wan 2.2 đã tinh chỉnh (4 steps, split 2, shift 5.0, dynamic frames, reanchor mặc định)."""
         cfg = read_yaml(os.path.join(os.path.dirname(os.path.dirname(__file__)), "config", "settings.yaml"))["motion"]
         self.assertTrue(cfg["continuity"]["reanchor_each_clip"])
         gen = MotionGenerator(ComfyClient("http://fake"), {**cfg, "model": "wan22_14b"})
         graph = gen.build("shot.png", "action prompt", "neg", 42)
-        self.assertEqual(6, graph["17"]["inputs"]["steps"])
-        self.assertEqual(3, graph["17"]["inputs"]["end_at_step"])
-        self.assertEqual(8.0, graph["14"]["inputs"]["shift"])
+        self.assertEqual(4, graph["17"]["inputs"]["steps"])
+        self.assertEqual(2, graph["17"]["inputs"]["end_at_step"])
+        self.assertEqual(5.0, graph["14"]["inputs"]["shift"])
         self.assertAlmostEqual(1.0, graph["12"]["inputs"]["strength_model"])
         self.assertAlmostEqual(1.0, graph["13"]["inputs"]["strength_model"])
 

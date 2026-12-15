@@ -58,9 +58,17 @@ step_end() {
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PROJECT_DIR="${CODE_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
-LOCAL_RUNTIME_DIR="${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}"
+if [[ -z "${AI_STUDIO_LOCAL_HOME:-}" ]]; then
+  if [[ -n "${COLAB_RELEASE_TAG:-}" || -n "${COLAB_GPU:-}" || ( -d /content && -z "${RUNPOD_POD_ID:-}" ) ]]; then
+    LOCAL_RUNTIME_DIR="/content/runtime"
+  else
+    LOCAL_RUNTIME_DIR="/opt/ai-video-studio-runtime"
+  fi
+else
+  LOCAL_RUNTIME_DIR="${AI_STUDIO_LOCAL_HOME}"
+fi
 USE_VOLUME_CACHE="${USE_VOLUME_CACHE:-auto}"   # auto | 1 | 0
 
 detect_persistent_volume() {
@@ -128,6 +136,35 @@ export OLLAMA_MODELS
 export PATH="${OLLAMA_HOME}/bin:${PATH}"
 export LD_LIBRARY_PATH="${OLLAMA_HOME}/lib/ollama:${LD_LIBRARY_PATH:-}"
 
+if [[ -n "${AI_STUDIO_VIENEU_VENV:-}" ]]; then
+  VIENEU_VENV="${AI_STUDIO_VIENEU_VENV}"
+elif [[ -n "${VIENEU_VENV:-}" ]]; then
+  VIENEU_VENV="${VIENEU_VENV}"
+elif [[ "${LOCAL_RUNTIME_DIR}" != "/opt/ai-video-studio-runtime" ]]; then
+  VIENEU_VENV="${LOCAL_RUNTIME_DIR}/vieneu-venv"
+else
+  VIENEU_VENV="/opt/vieneu-venv"
+fi
+export VIENEU_VENV
+export AI_STUDIO_VIENEU_VENV="${VIENEU_VENV}"
+export CODE_DIR="${PROJECT_DIR}"
+
+INSTALL_PROFILE="${INSTALL_PROFILE:-full}"          # full | minimal (bỏ SDXL, Qwen-Image base nếu single_model, Wan 5B, OmniVoice)
+if [[ "${INSTALL_PROFILE}" == "minimal" ]]; then
+  INSTALL_SDXL="${INSTALL_SDXL:-0}"
+  INSTALL_WAN5B="${INSTALL_WAN5B:-0}"
+  INSTALL_OMNIVOICE="${INSTALL_OMNIVOICE:-0}"
+  if [[ -z "${INSTALL_QWEN_IMAGE+x}" ]]; then
+    if grep -Eq '^[[:space:]]*single_model:[[:space:]]*true\b' "${PROJECT_DIR}/config/settings.yaml" 2>/dev/null; then
+      INSTALL_QWEN_IMAGE=0
+    else
+      INSTALL_QWEN_IMAGE=1
+    fi
+  fi
+else
+  INSTALL_OMNIVOICE="${INSTALL_OMNIVOICE:-1}"
+fi
+
 INSTALL_VIDEO_MODELS="${INSTALL_VIDEO_MODELS:-1}"
 INSTALL_QWEN_IMAGE="${INSTALL_QWEN_IMAGE:-1}"     # Qwen-Image + Lightning (~21 GB): dự phòng khi Edit lỗi
 INSTALL_QWEN_EDIT="${INSTALL_QWEN_EDIT:-1}"       # Qwen-Image-Edit giữ mặt nhân vật (~20 GB)
@@ -135,7 +172,9 @@ INSTALL_SDXL="${INSTALL_SDXL:-1}"                 # SDXL (~7 GB): dự phòng cu
 INSTALL_WAN14B="${INSTALL_WAN14B:-1}"             # Wan 2.2 14B I2V + LightX2V (~30 GB): chuyển động đẹp
 INSTALL_S2V="${INSTALL_S2V:-1}"                   # Wan 2.2 S2V 14B nhép miệng theo thoại (~17 GB)
 INSTALL_WAN5B="${INSTALL_WAN5B:-1}"               # Wan 2.2 5B (~10 GB): tự dùng trên pod yếu
+INSTALL_SAGEATTENTION="${INSTALL_SAGEATTENTION:-1}"
 PRELOAD_TTS_MODEL="${PRELOAD_TTS_MODEL:-1}"
+START_SERVICES="${START_SERVICES:-1}"
 UPDATE_COMFYUI="${UPDATE_COMFYUI:-0}"
 HF_DOWNLOAD_WORKERS="${HF_DOWNLOAD_WORKERS:-4}"
 DISK_WARN_GB="${DISK_WARN_GB:-60}"
@@ -401,8 +440,11 @@ create_venv "${STUDIO_VENV}"
 create_venv "${COMFY_VENV}"
 
 "${STUDIO_VENV}/bin/python" -m pip install -r "${PROJECT_DIR}/requirements.txt"
-"${STUDIO_VENV}/bin/python" -m pip install \
-  accelerate huggingface_hub omnivoice sentencepiece soundfile transformers
+STUDIO_EXTRA_PKGS=(accelerate huggingface_hub sentencepiece soundfile transformers)
+if [[ "${INSTALL_OMNIVOICE}" == "1" ]]; then
+  STUDIO_EXTRA_PKGS+=(omnivoice)
+fi
+"${STUDIO_VENV}/bin/python" -m pip install "${STUDIO_EXTRA_PKGS[@]}"
 
 # Cài hf_transfer (tùy chọn) để tải model Hugging Face tốc độ cao trên RunPod.
 if ! "${STUDIO_VENV}/bin/python" -c 'import hf_transfer' >/dev/null 2>&1; then
@@ -462,26 +504,11 @@ if (( HAS_VOLUME == 1 )); then
   fi
 fi
 
-# Luôn khởi động lại tiến trình do setup quản lý để chắc chắn dùng model local.
-if [[ -s "${RUN_DIR}/ollama.pid" ]]; then
-  old_ollama_pid="$(cat "${RUN_DIR}/ollama.pid" 2>/dev/null || true)"
-  if [[ "${old_ollama_pid}" =~ ^[0-9]+$ ]] && kill -0 "${old_ollama_pid}" 2>/dev/null; then
-    kill "${old_ollama_pid}" 2>/dev/null || true
-    for _ in {1..20}; do
-      kill -0 "${old_ollama_pid}" 2>/dev/null || break
-      sleep 0.5
-    done
-  fi
-fi
-if curl -fsS --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-  echo "[LỖI] Một Ollama khác vẫn chiếm cổng 11434. Chạy: pkill -x ollama" >&2
-  exit 1
-fi
-start_detached "${RUN_DIR}/ollama.pid" "${LOG_DIR}/ollama.log" \
-  env OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="${OLLAMA_MODELS}" \
-  PATH="${PATH}" LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
-  "${OLLAMA_HOME}/bin/ollama" serve
-wait_for_url http://127.0.0.1:11434/api/tags Ollama 60
+# Luôn khởi động lại tiến trình Ollama do setup quản lý qua start_services.sh để chắc chắn dùng model local.
+RESTART_OLLAMA=1 OLLAMA_HOME="${OLLAMA_HOME}" OLLAMA_MODELS="${OLLAMA_MODELS}" \
+  RUN_DIR="${RUN_DIR}" LOG_DIR="${LOG_DIR}" AI_STUDIO_LOCAL_HOME="${LOCAL_RUNTIME_DIR}" \
+  AI_STUDIO_HOME="${RUNTIME_DIR}" CODE_DIR="${PROJECT_DIR}" \
+  bash "${SCRIPT_DIR}/start_services.sh" --only ollama
 
 # Model Ollama: bản mặc định + bản của mức chất lượng ứng với VRAM/RAM pod này (quality.tiers).
 mapfile -t OLLAMA_WANTED < <("${STUDIO_VENV}/bin/python" - "${PROJECT_DIR}/config/settings.yaml" "${PROJECT_DIR}" <<'PY'
@@ -571,19 +598,28 @@ if total < 30 * 2**30:
     print("[INFO] GPU < 30 GB: giữ ollama.model qwen2.5:14b và motion.model wan22_5b")
 PY
 
+# Cài SageAttention (pip wheel; bỏ qua nếu thất bại) để tăng tốc Wan 2.2 / Qwen trên GPU >= sm_89.
+if [[ "${INSTALL_SAGEATTENTION}" == "1" ]] && ! "${COMFY_VENV}/bin/python" -c 'import sageattention' >/dev/null 2>&1; then
+  echo "[INFO] Cài sageattention (pip wheel; bỏ qua nếu thất bại)..."
+  "${COMFY_VENV}/bin/python" -m pip install --only-binary=sageattention sageattention || \
+    echo "[INFO] Không cài được wheel sageattention; ComfyUI sẽ chạy attention chuẩn."
+fi
+
 STUDIO_SITE_PACKAGES="$("${STUDIO_VENV}/bin/python" - <<'PY'
 import site
 print(site.getsitepackages()[0])
 PY
 )"
-PYTHONPATH="${STUDIO_SITE_PACKAGES}" "${COMFY_VENV}/bin/python" - <<'PY'
-import torch, torchaudio, transformers
-from omnivoice import OmniVoice
+INSTALL_OMNIVOICE="${INSTALL_OMNIVOICE}" PYTHONPATH="${STUDIO_SITE_PACKAGES}" "${COMFY_VENV}/bin/python" - <<'PY'
+import os, torch, torchaudio, transformers
 assert torch.cuda.is_available(), "Pipeline chính không nhận CUDA"
+extra = ""
+if os.environ.get("INSTALL_OMNIVOICE", "1") == "1":
+    from omnivoice import OmniVoice  # noqa: F401
+    extra = "; OmniVoice import thành công"
 print(
     f"[OK] Pipeline PyTorch {torch.__version__}; "
-    f"Torchaudio {torchaudio.__version__}; Transformers {transformers.__version__}; "
-    "OmniVoice import thành công"
+    f"Torchaudio {torchaudio.__version__}; Transformers {transformers.__version__}{extra}"
 )
 PY
 step_end
@@ -644,14 +680,15 @@ step_end
 # ==============================================================================
 step_start "7/8 - Chuẩn bị TTS, VieNeu-TTS, rclone và thư mục dự án"
 if [[ "${PRELOAD_TTS_MODEL}" == "1" ]]; then
-  TTS_MODEL="$("${STUDIO_VENV}/bin/python" - "${PROJECT_DIR}/config/settings.yaml" <<'PY'
-import sys, yaml
+  TTS_MODEL="$(INSTALL_OMNIVOICE="${INSTALL_OMNIVOICE}" "${STUDIO_VENV}/bin/python" - "${PROJECT_DIR}/config/settings.yaml" <<'PY'
+import os, sys, yaml
 with open(sys.argv[1], encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
 models = []
-tts_id = (cfg.get("tts") or {}).get("model_id")
-if tts_id:
-    models.append(tts_id)
+if os.environ.get("INSTALL_OMNIVOICE", "1") == "1":
+    tts_id = (cfg.get("tts") or {}).get("model_id")
+    if tts_id:
+        models.append(tts_id)
 if cfg.get("asr", {}).get("enabled", True):
     asr_id = cfg["asr"].get("model_id", "vinai/PhoWhisper-large")
     for mid in [asr_id] + list(cfg["asr"].get("fallback_model_ids") or []):
@@ -693,8 +730,8 @@ fi
 
 # Gọi pod/setup_vieneu.sh nếu có (Workstream B - VieNeu-TTS v3 Turbo trong venv riêng).
 if [[ -f "${SCRIPT_DIR}/setup_vieneu.sh" ]]; then
-  log "Chạy pod/setup_vieneu.sh (VieNeu-TTS)"
-  STUDIO_VENV="${STUDIO_VENV}" COMFY_VENV="${COMFY_VENV}" \
+  log "Chạy pod/setup_vieneu.sh (VieNeu-TTS -> ${VIENEU_VENV})"
+  VIENEU_VENV="${VIENEU_VENV}" STUDIO_VENV="${STUDIO_VENV}" COMFY_VENV="${COMFY_VENV}" \
     bash "${SCRIPT_DIR}/setup_vieneu.sh" || \
     echo "[CẢNH BÁO] pod/setup_vieneu.sh gặp lỗi; tool sẽ dùng TTS dự phòng." >&2
 fi
@@ -743,9 +780,12 @@ write_env_sh() {
   local target="$1"
   mkdir -p "$(dirname "${target}")"
   cat >"${target}" <<EOF
+export CODE_DIR="${PROJECT_DIR}"
 export AI_STUDIO_HOME="${RUNTIME_DIR}"
 export AI_STUDIO_LOCAL_HOME="${LOCAL_RUNTIME_DIR}"
 export AI_STUDIO_HAS_VOLUME="${HAS_VOLUME}"
+export VIENEU_VENV="${VIENEU_VENV}"
+export AI_STUDIO_VIENEU_VENV="${VIENEU_VENV}"
 export HF_HOME="${HF_HOME}"
 export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE}"
@@ -753,12 +793,17 @@ export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-0}"
 export TORCH_HOME="${TORCH_HOME}"
 export PIP_NO_CACHE_DIR=1
 export UV_CACHE_DIR="${UV_CACHE_DIR}"
+export OLLAMA_HOME="${OLLAMA_HOME}"
 export OLLAMA_MODELS="${OLLAMA_MODELS}"
 export PATH="${OLLAMA_HOME}/bin:\${PATH}"
 export LD_LIBRARY_PATH="${OLLAMA_HOME}/lib/ollama:\${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="${STUDIO_SITE_PACKAGES}:\${PYTHONPATH:-}"
 export AI_STUDIO_PYTHON="${COMFY_VENV}/bin/python"
+export COMFY_VENV="${COMFY_VENV}"
 export COMFYUI_DIR="${COMFY_DIR}"
+export CONFIG_DIR="${CONFIG_DIR}"
+export LOG_DIR="${LOG_DIR}"
+export RUN_DIR="${RUN_DIR}"
 EOF
 }
 write_env_sh "${LOCAL_RUNTIME_DIR}/env.sh"
@@ -832,27 +877,22 @@ step_end
 
 # ==============================================================================
 step_start "8/8 - Khởi động ComfyUI và kiểm tra tổng thể"
-if ! curl -fsS --max-time 3 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
-  start_detached "${RUN_DIR}/comfyui.pid" "${LOG_DIR}/comfyui.log" \
-    env HF_HOME="${HF_HOME}" TORCH_HOME="${TORCH_HOME}" \
-    "${COMFY_VENV}/bin/python" "${COMFY_DIR}/main.py" \
-    --listen 0.0.0.0 --port 8188 \
-    --extra-model-paths-config "${CONFIG_DIR}/extra_model_paths.yaml"
-fi
-if ! wait_for_url http://127.0.0.1:8188/system_stats ComfyUI 120; then
-  tail -n 100 "${LOG_DIR}/comfyui.log" || true
-  exit 1
-fi
+if [[ "${START_SERVICES}" == "1" ]]; then
+  AI_STUDIO_LOCAL_HOME="${LOCAL_RUNTIME_DIR}" AI_STUDIO_HOME="${RUNTIME_DIR}" \
+    CODE_DIR="${PROJECT_DIR}" bash "${SCRIPT_DIR}/start_services.sh"
 
-curl -fsS http://127.0.0.1:8188/object_info >"${RUN_DIR}/comfyui_object_info.json"
-for node in WanImageToVideo TextEncodeQwenImageEditPlus ModelSamplingAuraFlow WanSoundImageToVideo WanSoundImageToVideoExtend AudioEncoderLoader; do
-  if ! grep -q "\"${node}\"" "${RUN_DIR}/comfyui_object_info.json"; then
-    echo "[CẢNH BÁO] ComfyUI thiếu node ${node}. Cập nhật: UPDATE_COMFYUI=1 bash setup.sh" >&2
-  fi
-done
+  curl -fsS http://127.0.0.1:8188/object_info >"${RUN_DIR}/comfyui_object_info.json"
+  for node in WanImageToVideo TextEncodeQwenImageEditPlus ModelSamplingAuraFlow WanSoundImageToVideo WanSoundImageToVideoExtend AudioEncoderLoader; do
+    if ! grep -q "\"${node}\"" "${RUN_DIR}/comfyui_object_info.json"; then
+      echo "[CẢNH BÁO] ComfyUI thiếu node ${node}. Cập nhật: UPDATE_COMFYUI=1 bash setup.sh" >&2
+    fi
+  done
 
-(cd "${PROJECT_DIR}" && source "${LOCAL_RUNTIME_DIR}/env.sh" && "${COMFY_VENV}/bin/python" studio.py check) || \
-  echo "[CẢNH BÁO] Một số thành phần chưa sẵn sàng (xem danh sách trên); tool sẽ dùng phương án dự phòng."
+  (cd "${PROJECT_DIR}" && source "${LOCAL_RUNTIME_DIR}/env.sh" && "${COMFY_VENV}/bin/python" studio.py check) || \
+    echo "[CẢNH BÁO] Một số thành phần chưa sẵn sàng (xem danh sách trên); tool sẽ dùng phương án dự phòng."
+else
+  echo "[BỎ QUA] START_SERVICES=0 - hãy gọi 'bash pod/start_services.sh' để bật Ollama & ComfyUI."
+fi
 step_end
 
 TOTAL_SECS=$(( $(date +%s) - SETUP_START_TS ))

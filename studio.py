@@ -19,6 +19,7 @@ from typing import Optional
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+from core.hardware import code_dir  # noqa: E402
 from core.pipeline import STAGES, Studio  # noqa: E402
 from core.project import Project  # noqa: E402
 from core.style import list_art_styles, list_styles, list_themes  # noqa: E402
@@ -34,7 +35,7 @@ def load_config(path: str):
 
 def projects_dir(cfg) -> str:
     path = cfg.get("paths", {}).get("projects_dir", "projects")
-    return path if os.path.isabs(path) else os.path.join(ROOT, path)
+    return path if os.path.isabs(path) else os.path.join(code_dir(ROOT), path)
 
 
 def open_project(cfg, name: str) -> Project:

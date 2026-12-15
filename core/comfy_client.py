@@ -220,8 +220,8 @@ class ImageGenerator:
         self.comfy = comfy
         self.cfg = cfg
         self.art = art
-        self.width = int(cfg.get("width", 1664))
-        self.height = int(cfg.get("height", 928))
+        self.width = int(cfg.get("width", 1344))
+        self.height = int(cfg.get("height", 768))
         self._checked: Dict[str, List[str]] = {}
         self.active_workflow: Optional[str] = None
         self.edit_enabled = False
@@ -235,14 +235,23 @@ class ImageGenerator:
             return self._sdxl_graph(values)
         return self.comfy.fill_template(self.comfy.load_template(name), values)
 
-    def _values(self, name: str, positive: str, negative: str, seed: int, refs: List[str]) -> Dict[str, Any]:
+    def _values(
+        self,
+        name: str,
+        positive: str,
+        negative: str,
+        seed: int,
+        refs: List[str],
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+    ) -> Dict[str, Any]:
         section = dict(self.cfg.get(name) or {})
         values: Dict[str, Any] = {
             "positive": positive,
             "negative": negative,
             "seed": int(seed),
-            "width": int(section.get("width", self.width)),
-            "height": int(section.get("height", self.height)),
+            "width": int(width if width is not None else section.get("width", self.width)),
+            "height": int(height if height is not None else section.get("height", self.height)),
         }
         for key, value in section.items():
             values.setdefault(key, value)
@@ -312,6 +321,8 @@ class ImageGenerator:
         output_path: str,
         refs: Optional[List[str]] = None,
         ref_roles: Optional[List[str]] = None,
+        width: Optional[int] = None,
+        height: Optional[int] = None,
     ) -> str:
         if not self.active_workflow:
             self.prepare()
@@ -333,17 +344,17 @@ class ImageGenerator:
                     len(uploaded),
                     ref_roles=uploaded_roles if len(uploaded_roles) == len(uploaded) else None,
                 )
-                graph = self._graph(name, self._values(name, edit_positive, negative, seed, uploaded))
+                graph = self._graph(name, self._values(name, edit_positive, negative, seed, uploaded, width=width, height=height))
                 return self.comfy.run(graph, output_path)
             except Exception as exc:
                 log(f"Giữ mặt bằng ảnh mẫu lỗi ({exc}); vẽ không dùng ảnh mẫu.", "Ảnh")
         elif self.edit_enabled and self.cfg.get("single_model", True):
             # Một model cho mọi cảnh: không phải đổi qua lại hai model 20 GB (mỗi lần đổi phải nạp lại từ ổ).
             name = str(self.cfg.get("edit_workflow"))
-            graph = self._graph(name, self._values(name, positive, negative, seed, []))
+            graph = self._graph(name, self._values(name, positive, negative, seed, [], width=width, height=height))
             return self.comfy.run(graph, output_path)
         name = self.active_workflow
-        graph = self._graph(name, self._values(name, positive, negative, seed, []))
+        graph = self._graph(name, self._values(name, positive, negative, seed, [], width=width, height=height))
         return self.comfy.run(graph, output_path)
 
     @staticmethod
@@ -370,7 +381,8 @@ class ImageGenerator:
     def _sdxl_graph(self, v: Dict[str, Any]) -> Dict[str, Any]:
         sdxl = self.cfg.get("sdxl") or {}
         ckpt = self.art.get("sdxl_checkpoint") or sdxl.get("checkpoint", "sd_xl_base_1.0.safetensors")
-        width, height = int(sdxl.get("width", 1344)), int(sdxl.get("height", 768))
+        width = int(v.get("width") or sdxl.get("width", 1344))
+        height = int(v.get("height") or sdxl.get("height", 768))
         # Nội dung cảnh đưa vào CẢ text_g (OpenCLIP bigG - encoder mạnh) và text_l.
         def encode(text: str) -> Dict[str, Any]:
             return {

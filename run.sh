@@ -4,12 +4,14 @@
 #   bash run.sh status ten_du_an
 set -Eeuo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 
 ENV_SH=""
 for candidate in \
   "${AI_STUDIO_HOME:-}/env.sh" \
-  "${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}/env.sh" \
+  "${AI_STUDIO_LOCAL_HOME:-}/env.sh" \
+  "/content/runtime/env.sh" \
+  "/opt/ai-video-studio-runtime/env.sh" \
   "/workspace/ai-video-studio-runtime/env.sh"; do
   if [[ -n "${candidate}" && -f "${candidate}" ]]; then
     ENV_SH="${candidate}"

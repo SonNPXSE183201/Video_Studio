@@ -4,15 +4,76 @@ Không khởi tạo CUDA trong tiến trình chính (ComfyUI đang giữ GPU): �
 /proc/meminfo, giới hạn RAM của container lấy từ cgroup.
 """
 import copy
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.utils import log
 
 _CACHE: Optional[Dict[str, Any]] = None
 DISK_WARN_GB: float = 60.0
+DEFAULT_LOCAL_HOME: str = "/opt/ai-video-studio-runtime"
+COLAB_LOCAL_HOME: str = "/content/runtime"
+DEFAULT_VIENEU_VENV: str = "/opt/vieneu-venv"
+
+
+def is_colab() -> bool:
+    """Phát hiện đang chạy trong môi trường Google Colab."""
+    override = os.environ.get("AI_STUDIO_IS_COLAB")
+    if override is not None and override.strip() != "":
+        return override.strip().lower() in ("1", "true", "yes", "on")
+    if (
+        os.environ.get("COLAB_RELEASE_TAG")
+        or os.environ.get("COLAB_GPU")
+        or os.environ.get("COLAB_BACKEND_VERSION")
+    ):
+        return True
+    if "google.colab" in sys.modules:
+        return True
+    if os.path.isdir("/content") and not os.environ.get("RUNPOD_POD_ID"):
+        try:
+            if importlib.util.find_spec("google.colab") is not None:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def local_home() -> str:
+    """Thư mục runtime cục bộ (ghi đè bằng AI_STUDIO_LOCAL_HOME; mặc định /content/runtime trên Colab)."""
+    env = os.environ.get("AI_STUDIO_LOCAL_HOME", "").strip()
+    if env:
+        return env
+    return COLAB_LOCAL_HOME if is_colab() else DEFAULT_LOCAL_HOME
+
+
+def vieneu_venv_path(cfg_venv_path: Optional[str] = None) -> str:
+    """Đường dẫn venv VieNeu-TTS (ưu tiên env AI_STUDIO_VIENEU_VENV / VIENEU_VENV, hỗ trợ Colab)."""
+    for key in ("AI_STUDIO_VIENEU_VENV", "VIENEU_VENV"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    cfg_val = str(cfg_venv_path or "").strip()
+    if cfg_val:
+        if is_colab() and cfg_val == DEFAULT_VIENEU_VENV:
+            return os.path.join(local_home(), "vieneu-venv")
+        return cfg_val
+    if is_colab():
+        return os.path.join(local_home(), "vieneu-venv")
+    return DEFAULT_VIENEU_VENV
+
+
+def code_dir(default: Optional[str] = None) -> str:
+    """Thư mục mã nguồn dự án (ghi đè bằng CODE_DIR hoặc AI_STUDIO_CODE_DIR)."""
+    env = os.environ.get("CODE_DIR", "").strip() or os.environ.get("AI_STUDIO_CODE_DIR", "").strip()
+    if env:
+        return env
+    if default:
+        return default
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _existing_ancestor(path: str) -> str:
@@ -155,10 +216,22 @@ def pick_quality(cfg: Dict[str, Any], hw: Dict[str, Any]) -> Tuple[str, Dict[str
     quality = cfg.get("quality") or {}
     if not quality.get("auto", True):
         return "cố định (quality.auto: false)", {}
+    colab_guard = is_colab() and os.environ.get("AI_STUDIO_ALLOW_72B", "").strip() != "1"
+    disk_free = hw.get("disk_free_gb")
     name, changes = "mặc định", {}
     for tier in quality.get("tiers") or []:
-        if _meets(tier.get("min") or {}, hw):
-            name, changes = str(tier.get("name", "?")), dict(tier.get("set") or {})
+        tier_min = tier.get("min") or {}
+        tier_set = dict(tier.get("set") or {})
+        if not _meets(tier_min, hw):
+            continue
+        # Trên Colab (~236 GB đĩa) tránh tự kéo thêm Ollama 72B (~47 GB) làm tràn ổ.
+        ollama_model = str(tier_set.get("ollama.model") or "")
+        if "72b" in ollama_model.lower():
+            if colab_guard:
+                continue
+            if disk_free is not None and 0 < float(disk_free) < 130.0:
+                continue
+        name, changes = str(tier.get("name", "?")), tier_set
     return name, changes
 
 

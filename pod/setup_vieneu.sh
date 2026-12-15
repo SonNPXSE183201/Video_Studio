@@ -16,8 +16,8 @@
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-VIENEU_VENV="${VIENEU_VENV:-/opt/vieneu-venv}"
-CACHE_DIR="${VIENEU_CACHE_DIR:-${HF_HOME:-/opt/ai-video-studio-runtime/cache/huggingface}}"
+VIENEU_VENV="${AI_STUDIO_VIENEU_VENV:-${VIENEU_VENV:-/opt/vieneu-venv}}"
+CACHE_DIR="${VIENEU_CACHE_DIR:-${HF_HOME:-${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}/cache/huggingface}}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
 PRELOAD_PHOWHISPER="${PRELOAD_PHOWHISPER:-1}"
 FORCE_REINSTALL="${FORCE_REINSTALL:-0}"

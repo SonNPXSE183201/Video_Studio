@@ -8,7 +8,13 @@ Biến chương truyện chữ tiếng Việt (tiên hiệp, tu tiên, trọng s
 - hỗ trợ **pod chỉ dùng Container Disk** (không cần network volume): trạng thái bền vững (`bible`, `refs`, voice map, `.done`, tóm tắt chương) tự động đồng bộ qua Google Drive (`_state/`);
 - **chế độ pilot (`--max-scenes N`)**: dựng thử trọn luồng N cảnh đầu mỗi chương (`Chuong_0001_pilot.mp4`), upload thẳng lên Drive mà không đánh dấu `.done`.
 
-Chạy hoàn toàn bằng terminal trên RunPod.
+Chạy hoàn toàn bằng terminal trên **RunPod** hoặc qua Notebook trên **Google Colab Pro** (xem [docs/HUONG_DAN_COLAB.md](docs/HUONG_DAN_COLAB.md) và [colab/AI_Video_Studio_Colab.ipynb](colab/AI_Video_Studio_Colab.ipynb)).
+
+### Tối ưu tốc độ & đa dạng khung hình
+- **Wan 2.2 14B LightX2V 4 bước (`split_step: 2`, `shift: 5.0`)** kết hợp dynamic frames theo độ dài shot, **SageAttention + `--fast fp8_matrix_mult`** (tự bật khi cài được `sageattention` trên GPU compute capability ≥ 8.9).
+- **Keyframe `1344×768`** cho shot cảnh (giữ nguyên `1664×928` cho chân dung casting), **QA chỉ chạy trên shot có nhân vật (`qa.characters_only: true`, `max_rounds: 1`)** và không unload ComfyUI trên GPU ≥ 80 GB.
+- **Gộp shot dẫn truyện ngắn `< 2.5s`** cùng nhân vật & bối cảnh (shot thoại giữ riêng từng dòng), tùy chọn **Ken Burns cho shot thiết lập không nhân vật (`motion.still_establishing: true`)**, và **luân phiên cỡ cảnh / góc máy / chuyển động camera** sau LLM (không bao giờ lặp 3 shot liên tiếp giống nhau).
+- **Hỗ trợ Google Colab Pro:** `upload.backend: auto|rclone|mount`, tự động checkpoint `work/chXXXX` mỗi 5 ảnh/shot lên `<Series>/_checkpoint/chXXXX/` để resume khi đứt phiên, và `INSTALL_PROFILE=minimal` bỏ model dự phòng để vừa ổ đĩa Colab.
 
 **Bạn chỉ cần thả file chương `.txt` vào (hoặc cấu hình kéo từ Drive), tool tự làm phần còn lại.**
 
@@ -147,8 +153,11 @@ AI_Video_Studio/
 │
 ├── pod/
 │   ├── bootstrap.sh          MỘT LỆNH cho pod mới / vừa Start: clone hoặc cập nhật code vào /root, chạy setup
-│   └── setup_pod.sh          Cài gói hệ thống, venv, Ollama, ComfyUI; tải model; chép model sang ổ nhanh;
-│                             khởi động dịch vụ; chạy check. Biến INSTALL_* bật/tắt từng nhóm model
+│   ├── setup_pod.sh          Cài gói hệ thống, venv, Ollama, ComfyUI, sageattention; hỗ trợ INSTALL_PROFILE=minimal
+│   └── start_services.sh     Khởi động Ollama + ComfyUI (tự bật SageAttention/FP8 khi GPU >= 8.9), dùng chung RunPod & Colab
+│
+├── colab/
+│   └── AI_Video_Studio_Colab.ipynb   Notebook Google Colab Pro (7 bước, Drive mount, checkpoint/resume)
 │
 ├── config/
 │   ├── settings.yaml         Cấu hình chung: LLM, TTS, ASR, ảnh, QA, casting, chuyển động (auto/14B/5B/S2V),
@@ -198,6 +207,7 @@ AI_Video_Studio/
 │   └── fonts/                Font phụ đề tự thêm (không đưa lên git)
 │
 ├── docs/HUONG_DAN_RUNPOD.md  Hướng dẫn RunPod: GPU, tài khoản mới, Stop/Start, đo hiệu năng, sự cố
+├── docs/HUONG_DAN_COLAB.md   Hướng dẫn Google Colab Pro: chọn GPU, chi phí CU/chương, giữ tab mở, resume checkpoint
 └── tests/                    Test chạy không cần GPU: python -m unittest discover -s tests -t .
     ├── test_text_audio.py    Chuẩn hóa tiếng Việt, chia đoạn, audio, phụ đề
     ├── test_director_comfy.py Đạo diễn, ghép prompt, workflow ComfyUI, graph Wan/S2V, tự chọn model

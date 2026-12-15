@@ -28,15 +28,30 @@ population_negative:
   crowd: "empty scene, repeated face, identical outfits"
 
 shot_framing:
+  establishing_wide: "ESTABLISHING WIDE SHOT from a distance, sweeping view of the full environment and architecture, figures small in context, layered atmospheric depth"
   close_up: "CLOSE-UP shot, the face fills most of the frame, head and shoulders only, expressive eyes, shallow depth of field"
   medium_shot: "MEDIUM SHOT, waist-up framing, three-quarter angle, readable hand gesture"
   wide_shot: "WIDE SHOT from a distance, full body figures small in the frame, the whole environment and architecture visible, layered depth"
   action_shot: "dynamic action composition, readable motion, grounded anatomy"
-  over_shoulder: "over-the-shoulder shot, conversation framing"
-  insert: "detailed insert shot of an object, macro detail"
+  over_shoulder: "OVER-THE-SHOULDER shot, foreground blurred shoulder framing the conversation partner, cinematic depth and eyeline"
+  over_shoulder_reaction: "OVER-THE-SHOULDER reaction shot, foreground blurred shoulder framing the listener's expressive face and shifting gaze"
+  insert: "detailed INSERT shot of a key prop or hand gesture, tight macro detail, shallow depth of field"
+  low_angle: "LOW ANGLE dramatic shot looking upward at the subject, imposing silhouette against towering architecture or sky"
+  high_angle: "HIGH ANGLE shot looking downward at the subject and surroundings, revealing spatial layout and dramatic scale"
+  profile_shot: "SIDE PROFILE shot, crisp side contour of the face and posture, dramatic rim lighting along the silhouette"
+  three_quarter: "THREE-QUARTER angle medium-close shot, dynamic diagonal body orientation, sculptural lighting across the face"
   empty: "WIDE establishing shot of an empty deserted place, nobody present, the whole environment and architecture visible, layered depth"
+  empty_wide_shot: "WIDE establishing shot of an empty deserted place, nobody present, the whole environment and architecture visible, layered depth"
+  empty_establishing_wide: "ESTABLISHING WIDE SHOT of an empty deserted place, nobody present, sweeping architecture and layered atmospheric depth"
   empty_close_up: "CLOSE-UP insert of an object or detail, nobody present, macro detail, shallow depth of field"
-  empty_insert: "detailed insert shot of an object, nobody present, macro detail"
+  empty_insert: "detailed INSERT shot of an object or prop, nobody present, macro detail, shallow depth of field"
+
+camera_angles:
+  eye_level: "eye-level camera"
+  three_quarter: "three-quarter camera angle"
+  low_angle: "dramatic low-angle camera looking upward"
+  high_angle: "elevated high-angle camera looking downward"
+  profile: "side-profile camera angle"
 
 # Biến khái niệm trừu tượng trong truyện thành hình ảnh cụ thể.
 # pattern là regex (tiếng Việt, không phân biệt hoa thường) trên đoạn văn của cảnh.

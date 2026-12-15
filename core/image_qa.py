@@ -54,9 +54,23 @@ class ImageQA:
         self.series = series
         self.enabled = bool(cfg.get("enabled", True))
         self.min_score = int(cfg.get("min_score", 6))
+        self.characters_only = bool(cfg.get("characters_only", False))
 
     def available(self) -> bool:
         return self.enabled and self.ollama.has_model(self.ollama.vision_model)
+
+    def should_review(self, scene: Dict[str, Any]) -> bool:
+        """Nếu `qa.characters_only: true`, chỉ QA các shot có nhân vật xuất hiện."""
+        if not self.enabled:
+            return False
+        if not self.characters_only:
+            return True
+        meta = scene.get("meta") or {}
+        visible = meta.get("visible_character_ids") or []
+        if visible:
+            return True
+        pop = str(meta.get("population_mode") or "none").strip().lower()
+        return pop not in ("none", "")
 
     def check_gender(self, image_path: str, expected_gender: str) -> Dict[str, Any]:
         """Kiểm tra giới tính nhân vật trong ảnh casting bằng VLM ('is this person a man or a woman?')."""

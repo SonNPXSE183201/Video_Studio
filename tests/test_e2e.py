@@ -249,6 +249,7 @@ class EndToEndTests(unittest.TestCase):
         cfg["video"]["bgm"]["enabled"] = False
         cfg["upload"]["enabled"] = False
         cfg["motion"]["ratio"] = 0.2
+        cfg["motion"]["still_establishing"] = False
         from core.utils import set_log_file
 
         self.addCleanup(set_log_file, None)

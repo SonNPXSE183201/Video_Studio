@@ -8,9 +8,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from core.audio_utils import normalize_rms, read_wav, to_mono_float, trim_silence, write_wav
+from core.hardware import DEFAULT_VIENEU_VENV, vieneu_venv_path
 from core.utils import log
 
-DEFAULT_VIENEU_VENV = "/opt/vieneu-venv"
 VIENEU_SAMPLE_RATE = 48_000
 DEFAULT_NARRATOR_VOICE = "Ngọc Huyền"
 
@@ -57,12 +57,7 @@ class _VieNeuWorkerClient:
         vcfg = dict(cfg.get("vieneu") or {})
         self.cfg = cfg
         self.vcfg = vcfg
-        self.venv_path = str(
-            vcfg.get("venv_path")
-            or cfg.get("venv_path")
-            or os.environ.get("VIENEU_VENV")
-            or DEFAULT_VIENEU_VENV
-        )
+        self.venv_path = vieneu_venv_path(vcfg.get("venv_path") or cfg.get("venv_path"))
         self.worker_python = str(
             vcfg.get("worker_python")
             or cfg.get("worker_python")

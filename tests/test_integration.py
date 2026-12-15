@@ -49,6 +49,7 @@ def _base_cfg():
     cfg["casting"]["candidates"] = 1
     cfg["casting"]["min_scenes"] = 1
     cfg["casting"]["min_mentions"] = 1
+    cfg["motion"]["still_establishing"] = False
     return cfg
 
 
@@ -95,6 +96,7 @@ class SettingsAndDriveLayoutTests(unittest.TestCase):
         self.assertTrue(cfg["upload"]["state_sync"])
         self.assertEqual("_state", cfg["upload"]["state_subfolder"])
         self.assertIn("continuity", cfg["motion"])
+        self.assertTrue(cfg["motion"]["still_establishing"])
         self.assertIn("min_disk_free_gb", cfg["runpod"])
 
     def test_drive_destinations_under_ai_video_studio_folder(self):

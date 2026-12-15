@@ -14,7 +14,7 @@ from core.audio_utils import extract_speaker_track, speaker_intervals
 from core.character_registry import CharacterRegistry
 from core.comfy_client import ComfyClient, ImageGenerator
 from core.drive_sync import DriveSync
-from core.hardware import DISK_WARN_GB, apply_quality, detect, warn_if_low_disk
+from core.hardware import DISK_WARN_GB, apply_quality, code_dir, detect, is_colab, warn_if_low_disk
 from core.image_qa import ImageQA
 from core.location_registry import LocationRegistry
 from core.motion_client import MotionGenerator
@@ -49,10 +49,11 @@ def resolve_path(path: str, project: Optional[Project] = None) -> str:
         return ""
     if os.path.isabs(path):
         return path
-    for base in ((project.root if project else None), ROOT, os.getcwd()):
+    repo_root = code_dir(ROOT)
+    for base in ((project.root if project else None), repo_root, ROOT, os.getcwd()):
         if base and os.path.exists(os.path.join(base, path)):
             return os.path.join(base, path)
-    return os.path.join(ROOT, path)
+    return os.path.join(repo_root, path)
 
 
 class Studio:
@@ -71,6 +72,7 @@ class Studio:
         # Tự nâng chất lượng theo VRAM/RAM của pod (settings.yaml > quality).
         min_disk_gb = float(cfg.get("runpod", {}).get("min_disk_free_gb", DISK_WARN_GB))
         hw = detect(min_disk_gb=min_disk_gb)
+        self.hw: Dict[str, Any] = dict(hw)
         base_llm = (cfg.get("ollama") or {}).copy()
         cfg, tier, changes = apply_quality(cfg, hw)
         self.cfg = cfg
@@ -167,6 +169,43 @@ class Studio:
         if reason:
             log(f"Đồng bộ state lên Drive ({reason})...", "Drive")
         return self.drive.push_state(self.project.root, folder)
+
+    def _checkpoint_enabled(self) -> bool:
+        return (
+            not self.opt.get("no_state_sync")
+            and self.drive.available()
+            and self.drive.checkpoint_work_enabled()
+        )
+
+    def _pull_checkpoint(self, number: int, work: str) -> bool:
+        if not self._checkpoint_enabled() or self.project.is_done(number):
+            return False
+        return self.drive.pull_checkpoint(work, self.drive_folder, number)
+
+    def _push_checkpoint(self, number: int, work: str, reason: str = "") -> bool:
+        if not self._checkpoint_enabled():
+            return False
+        if reason:
+            log(f"Lưu checkpoint ch{number:04d} ({reason})...", "Drive")
+        return self.drive.push_checkpoint(work, self.drive_folder, number)
+
+    def _delete_checkpoint(self, number: int) -> bool:
+        if not self._checkpoint_enabled():
+            return False
+        return self.drive.delete_checkpoint(self.drive_folder, number)
+
+    def _keep_comfy_for_vlm(self) -> bool:
+        vram = float((getattr(self, "hw", None) or {}).get("vram_gb") or 0)
+        threshold = float(self.cfg.get("qa", {}).get("keep_comfy_min_vram_gb", 80))
+        return vram >= threshold
+
+    def _free_gpu_for_vlm(self) -> None:
+        """Chuẩn bị VRAM cho VLM QA: trên GPU >= 80 GB giữ nguyên ComfyUI để tránh nạp lại model."""
+        if self._keep_comfy_for_vlm():
+            self.tts.unload()
+            self.asr.unload()
+        else:
+            self.free_gpu(keep="ollama")
 
     def free_gpu(self, keep: str) -> None:
         """Chỉ giữ một nhóm model trên GPU để không tràn VRAM."""
@@ -357,7 +396,23 @@ class Studio:
         return not failures
 
     def stop_pod(self) -> None:
-        """Tắt pod để ngừng tính tiền: RunPod API (khóa có sẵn trong pod), dự phòng runpodctl."""
+        """Tắt pod/runtime để ngừng tính tiền (RunPod API / runpodctl, hoặc runtime.unassign() trên Colab)."""
+        if is_colab():
+            log("Đang chạy trên Google Colab: đồng bộ đĩa và gọi runtime.unassign()...", "Studio")
+            try:
+                if hasattr(os, "sync"):
+                    os.sync()
+                time.sleep(5)
+            except Exception:
+                pass
+            try:
+                from google.colab import runtime  # type: ignore
+
+                runtime.unassign()
+                return
+            except Exception as exc:
+                log(f"Không gọi được google.colab.runtime.unassign(): {exc}", "Studio")
+                return
         pod_id = os.environ.get("RUNPOD_POD_ID")
         if not pod_id:
             log("Không thấy RUNPOD_POD_ID (không chạy trên RunPod?), không tự tắt pod.", "Studio")
@@ -385,6 +440,7 @@ class Studio:
     # ============================================================ chapter
     def process_chapter(self, number: int, path: str) -> None:
         work = self.project.chapter_dir(number)
+        self._pull_checkpoint(number, work)
         state = self.project.load_chapter_state(number)
         with open(path, "r", encoding="utf-8") as handle:
             raw = handle.read()
@@ -523,6 +579,7 @@ class Studio:
         compiled = director.compile(aligned_shots, number, lambda idx: self.project.scene_override(number, idx))
         durations = self._scene_durations(compiled, timeline)
         log(f"Biên tập chi tiết: {scene_count} cảnh -> {len(compiled)} shot (trung bình {timeline['total_duration_sec'] / max(1, len(compiled)):.1f}s/shot).", "Đạo diễn")
+        self._push_checkpoint(number, work, "audio")
         if self.until == "audio":
             return
 
@@ -613,6 +670,10 @@ class Studio:
             if self.drive.upload(out, f"{self.drive_folder}/chapters"):
                 state[uploaded_key] = True
                 self.project.save_chapter_state(number, state)
+        if not self.pilot_mode and self.until in (None, "render"):
+            upload_needed = bool(self.cfg.get("upload", {}).get("upload_chapters", False)) and self.drive.available()
+            if (not upload_needed) or state.get(uploaded_key):
+                self._delete_checkpoint(number)
 
     @staticmethod
     def _shot_stem(shot: Dict[str, Any]) -> str:
@@ -766,6 +827,8 @@ class Studio:
             return
         log(f"Casting ảnh mẫu cho {len(targets)} nhân vật: {', '.join(targets)}", "Casting")
         images = self.images()
+        cast_w = int(ccfg.get("width") or self.cfg.get("image", {}).get("casting_width", 1664))
+        cast_h = int(ccfg.get("height") or self.cfg.get("image", {}).get("casting_height", 928))
         n_candidates = max(1, int(ccfg.get("candidates", 3)))
         candidates: Dict[str, List[str]] = {}
         for cid in targets:
@@ -776,7 +839,10 @@ class Studio:
                 out = os.path.join(folder, f"candidate_{k + 1}.png")
                 seed = self.chars.get_seed(cid) + k * 101
                 try:
-                    images.generate(positive, negative, seed, out)
+                    if isinstance(images, ImageGenerator):
+                        images.generate(positive, negative, seed, out, width=cast_w, height=cast_h)
+                    else:
+                        images.generate(positive, negative, seed, out)
                     paths.append(out)
                 except Exception as exc:
                     log(f"Casting {cid} ứng viên {k + 1} lỗi: {exc}", "Casting")
@@ -818,7 +884,7 @@ class Studio:
             return valid_scored, rejected_scored
 
         if use_qa:
-            self.free_gpu(keep="ollama")
+            self._free_gpu_for_vlm()
         chosen: Dict[str, str] = {}
         retry_ids: List[str] = []
         fallback_best: Dict[str, str] = {}
@@ -847,14 +913,17 @@ class Studio:
                     out = os.path.join(folder, f"candidate_retry_{k + 1}.png")
                     seed = self.chars.get_seed(cid) + 5003 + k * 211
                     try:
-                        images.generate(positive, negative, seed, out)
+                        if isinstance(images, ImageGenerator):
+                            images.generate(positive, negative, seed, out, width=cast_w, height=cast_h)
+                        else:
+                            images.generate(positive, negative, seed, out)
                         paths.append(out)
                     except Exception as exc:
                         log(f"Casting retry {cid} ứng viên {k + 1} lỗi: {exc}", "Casting")
                 if paths:
                     retry_candidates[cid] = paths
             if retry_candidates:
-                self.free_gpu(keep="ollama")
+                self._free_gpu_for_vlm()
                 for cid, paths in retry_candidates.items():
                     valid, rejected = evaluate_candidates(cid, paths)
                     if valid:
@@ -947,6 +1016,7 @@ class Studio:
         todo.sort(key=model_order)
         if todo:
             log(f"Vẽ {len(todo)}/{len(compiled)} ảnh ({images.active_workflow})...", "Ảnh")
+        cp_every = max(1, int(getattr(self.drive, "checkpoint_every", 5)))
         for n, scene in enumerate(todo, start=1):
             try:
                 draw(scene, 0)
@@ -957,7 +1027,11 @@ class Studio:
             self.project.save_chapter_state(number, state)   # lưu từng ảnh: dừng giữa chừng không mất ảnh đã vẽ
             if n % 5 == 0:
                 log(f"  {n}/{len(todo)} ảnh", "Ảnh")
+            if n % cp_every == 0:
+                self._push_checkpoint(number, work, f"{n}/{len(todo)} ảnh")
         self.project.save_chapter_state(number, state)
+        if todo:
+            self._push_checkpoint(number, work, f"xong {len(todo)} ảnh")
 
         qa = ImageQA(self.ollama, qa_cfg, self.style, self.series)
         if not qa.enabled:
@@ -965,12 +1039,25 @@ class Studio:
         if not qa.available():
             log(f"Bỏ qua QA ảnh: chưa có model thị giác {self.ollama.vision_model} trong Ollama.", "QA")
             return
-        max_rounds = int(qa_cfg.get("max_rounds", 2))
+        max_rounds = int(qa_cfg.get("max_rounds", 1))
         for round_no in range(max_rounds + 1):
-            pending = [s for s in compiled if records.get(str(s["index"]), {}).get("qa") is None]
+            pending = []
+            skipped_no_char = 0
+            for s in compiled:
+                rec = records.get(str(s["index"]))
+                if not rec or rec.get("qa") is not None:
+                    continue
+                if not qa.should_review(s):
+                    rec["qa"] = {"ok": True, "skipped": True, "reason": "no_visible_characters"}
+                    skipped_no_char += 1
+                    continue
+                pending.append(s)
+            if skipped_no_char:
+                self.project.save_chapter_state(number, state)
+                log(f"QA bỏ qua {skipped_no_char} shot không có nhân vật (qa.characters_only: true).", "QA")
             if not pending:
                 break
-            self.free_gpu(keep="ollama")
+            self._free_gpu_for_vlm()
             log(f"QA ảnh vòng {round_no + 1}: kiểm {len(pending)} ảnh...", "QA")
             failed = []
             for scene in pending:
@@ -984,7 +1071,8 @@ class Studio:
             if not retry or round_no == max_rounds:
                 break
             self.ollama.unload_all()
-            self.free_gpu(keep="comfy")
+            if not self._keep_comfy_for_vlm():
+                self.free_gpu(keep="comfy")
             log(f"Vẽ lại {len(retry)} ảnh chưa đạt: {[s['index'] for s in retry]}", "QA")
             for scene in retry:
                 rec = records[str(scene["index"])]
@@ -996,6 +1084,7 @@ class Studio:
                 except Exception as exc:
                     log(f"Vẽ lại cảnh {scene['index']} lỗi: {exc}", "QA")
             self.project.save_chapter_state(number, state)
+            self._push_checkpoint(number, work, f"QA vòng {round_no + 1}")
         self.ollama.unload_all()
 
     # ============================================================== motion
@@ -1039,6 +1128,23 @@ class Studio:
         sf.write(out, clip, sr)
         return out
 
+    @staticmethod
+    def _is_still_establishing_shot(shot: Dict[str, Any]) -> bool:
+        """Cảnh dẫn truyện không nhân vật (population_mode=none, wide/establishing) -> dùng Ken Burns thay Wan."""
+        meta = shot.get("meta") or {}
+        role = str(meta.get("shot_role") or shot.get("shot_role") or "narration").strip().lower()
+        if role != "narration":
+            return False
+        if meta.get("speaker_id") or shot.get("speaker_id"):
+            return False
+        pop = str(meta.get("population_mode") or "none").strip().lower()
+        vis = meta.get("visible_character_ids") or []
+        if pop != "none" or vis:
+            return False
+        shot_type = str(meta.get("shot_type") or "").strip().lower()
+        visual_type = str(meta.get("visual_type") or "").strip().lower()
+        return shot_type in ("wide_shot", "establishing_wide", "establishing", "empty") or visual_type == "environment"
+
     def _render_motion(self, compiled, durations, number: int, work: str, state: Dict[str, Any],
                        timeline: Optional[Dict[str, Any]] = None, chunks: Optional[List[Dict[str, Any]]] = None,
                        audio_wav: Optional[str] = None) -> Dict[int, str]:
@@ -1054,6 +1160,20 @@ class Studio:
             chosen = [s["index"] for s in compiled if s.get("motion_override") is not False]
         else:
             chosen = self._choose_motion(compiled, durations)
+        if bool(mcfg.get("still_establishing", False)):
+            skipped = [
+                idx for idx in chosen
+                if by_index[idx].get("motion_override") is not True
+                and self._is_still_establishing_shot(by_index[idx])
+            ]
+            if skipped:
+                log(
+                    f"Dùng Ken Burns cho {len(skipped)} shot thiết lập không nhân vật (motion.still_establishing: true): "
+                    f"{skipped[:10]}{'...' if len(skipped) > 10 else ''}",
+                    "Motion",
+                )
+                skip_set = set(skipped)
+                chosen = [idx for idx in chosen if idx not in skip_set]
 
         # Thoại: cảnh có người nói đang ở một mình trong khung -> S2V nhép miệng (track riêng từng speaker).
         lipsync = bool(mcfg.get("lipsync", True)) and motion.s2v_ready and timeline and chunks and audio_wav
@@ -1158,6 +1278,7 @@ class Studio:
             log(f"Chuyển động {len(todo)} shot ({motion.model}: {len(todo) - n_s2v} shot / {n_clips} clip; "
                 f"nhép miệng S2V: {n_s2v} shot)...", "Motion")
         started = time.time()
+        cp_every = max(1, int(getattr(self.drive, "checkpoint_every", 5)))
         for n, task in enumerate(todo, start=1):
             scene, clip = task["scene"], task["clip"]
             image = self._shot_image_path(work, scene)
@@ -1194,8 +1315,12 @@ class Studio:
             else:
                 records.pop(str(scene["index"]), None)
             self.project.save_chapter_state(number, state)
+            if n % cp_every == 0:
+                self._push_checkpoint(number, work, f"motion {n}/{len(todo)}")
             per = (time.time() - started) / n
             log(f"  shot {n}/{len(todo)} ({task['mode']}, {task['seconds']:.1f}s) - còn ~{per * (len(todo) - n) / 60:.0f} phút", "Motion")
+        if todo:
+            self._push_checkpoint(number, work, f"xong {len(todo)} motion")
         self.comfy.free_memory()
         return clips
 
@@ -1292,5 +1417,6 @@ class Studio:
             if record.get("uploaded") and ucfg.get("cleanup_after_upload", True):
                 for number, _ in group:
                     freed = self.project.mark_done(number, {"episode": episode_no, "file": name, "drive_folder": self.drive_folder})
+                    self._delete_checkpoint(number)
                     log(f"Chương {number}: đã lên Drive, đánh dấu .done, xóa {freed / 1e9:.1f} GB file trung gian.", "Dọn dẹp")
                 self._push_state(f"xong tập {episode_no}")
