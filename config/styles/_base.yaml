@@ -21,7 +21,7 @@ motion_negative: >-
   sudden scene cut, new person appearing, duplicate person, twins, clone, same face twice, warped limbs, text, watermark
 
 population_negative:
-  none: "person, people, human, human face, portrait, body, silhouette"
+  none: "person, people, human, man, woman, child, human face, portrait, body, silhouette, figure, character, crowd"
   single: "two people, multiple people, group, crowd, background people, twins, clone, duplicate person"
   pair: "single person, three people, group, crowd, background people, duplicate person, twins, clone, same face twice"
   group: "empty scene, repeated face, identical outfits"
@@ -34,6 +34,9 @@ shot_framing:
   action_shot: "dynamic action composition, readable motion, grounded anatomy"
   over_shoulder: "over-the-shoulder shot, conversation framing"
   insert: "detailed insert shot of an object, macro detail"
+  empty: "WIDE establishing shot of an empty deserted place, nobody present, the whole environment and architecture visible, layered depth"
+  empty_close_up: "CLOSE-UP insert of an object or detail, nobody present, macro detail, shallow depth of field"
+  empty_insert: "detailed insert shot of an object, nobody present, macro detail"
 
 # Biến khái niệm trừu tượng trong truyện thành hình ảnh cụ thể.
 # pattern là regex (tiếng Việt, không phân biệt hoa thường) trên đoạn văn của cảnh.

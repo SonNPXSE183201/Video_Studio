@@ -1154,7 +1154,7 @@ class SceneDirector:
 
     def _population_phrase(self, population: str, ids: List[str]) -> str:
         if population == "none":
-            return "no people, environment or object focus"
+            return "no people at all, completely empty and deserted, uninhabited, environment and object focus only"
         if population == "single":
             gender = self.chars.get_gender(ids[0]) if ids else "unknown"
             noun = {"male": "man", "female": "woman"}.get(gender, "person")
@@ -1228,7 +1228,13 @@ class SceneDirector:
                 meta["visible_character_ids"] = ids
 
             resolved_refs = self.resolve_references({**scene, "meta": meta}, chapter)
-            framing = (self.style.get("shot_framing") or {}).get(meta.get("shot_type", "medium_shot"), "")
+            framing_map = self.style.get("shot_framing") or {}
+            framing = framing_map.get(meta.get("shot_type", "medium_shot"), "")
+            if meta.get("population_mode", "none") == "none":
+                # Cảnh không người: không dùng cỡ cảnh có chữ "figures/face" (model sẽ tự vẽ thêm người)
+                framing = framing_map.get("empty_" + str(meta.get("shot_type", "wide_shot")), "") or framing_map.get(
+                    "empty", "WIDE establishing shot of an empty deserted place, nobody present"
+                )
             parts: List[str] = []
             if resolved_refs["pair_ref_cue"]:
                 parts.append(resolved_refs["pair_ref_cue"])
