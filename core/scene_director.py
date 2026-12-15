@@ -599,7 +599,10 @@ class SceneDirector:
                 meta["location_id"] = self.locs.resolve(override["location_id"]) or meta.get("location_id")
 
             ids = meta["visible_character_ids"]
-            parts: List[str] = [self._population_phrase(meta["population_mode"], ids)]
+            framing = (self.style.get("shot_framing") or {}).get(meta["shot_type"], "")
+            # Cỡ cảnh đặt ĐẦU prompt để model ưu tiên bố cục (tránh mọi cảnh cùng trung cảnh chính diện).
+            parts: List[str] = [framing] if framing else []
+            parts.append(self._population_phrase(meta["population_mode"], ids))
             subject = meta.get("subject_en") or "a cinematic moment from the story"
             parts.append(subject)
             for key in ("action_en", "expression_en"):
@@ -631,9 +634,6 @@ class SceneDirector:
                 light += f", {meta['mood_en']}"
             parts.append(light)
             parts.extend(self._guards(scene["text"], meta["population_mode"]))
-            framing = (self.style.get("shot_framing") or {}).get(meta["shot_type"], "")
-            if framing:
-                parts.append(framing)
             parts.append(self.series.get("era_en") or self.style.get("world_en", ""))
             if override.get("extra_en"):
                 parts.append(str(override["extra_en"]))

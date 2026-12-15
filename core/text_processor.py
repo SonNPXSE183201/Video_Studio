@@ -57,6 +57,9 @@ def clean_paragraphs(raw_text: str) -> List[str]:
         if re.match(r"^(NGUYÊN TÁC|Thời gian|Tác giả|Nguồn|Converter|Editor)\s*:", stripped, re.IGNORECASE):
             continue
         line = re.sub(r"[·•・]", "", stripped)            # c·hết -> chết
+        # Chữ bị chèn dấu để lách kiểm duyệt: "ch.ết", "ch. ết", "ch*t" -> "chết" (chữ thường hai bên).
+        line = re.sub(r"\b([a-zđ]{1,3})[.*](?=[a-zà-ỹđ])", r"\1", line)              # ch.ết, ch*t
+        line = re.sub(r"\b([bcdđghklmnpqrstvx]{1,3})\.\s(?=[aăâeêioôơuưyà-ỹ])", r"\1", line)  # ch. ết
         line = re.sub(r"(?:\.\s*){3,}|…+", "…", line)
         line = re.sub(r"\s*…\s*", "… ", line).strip()
         line = re.sub(r"[ \t　]+", " ", line)

@@ -28,9 +28,9 @@ population_negative:
   crowd: "empty scene, repeated face, identical outfits"
 
 shot_framing:
-  close_up: "close-up shot, expressive face, shallow depth of field"
-  medium_shot: "medium shot, waist-up framing, readable gesture"
-  wide_shot: "wide establishing shot, full environment visible, layered depth"
+  close_up: "CLOSE-UP shot, the face fills most of the frame, head and shoulders only, expressive eyes, shallow depth of field"
+  medium_shot: "MEDIUM SHOT, waist-up framing, three-quarter angle, readable hand gesture"
+  wide_shot: "WIDE SHOT from a distance, full body figures small in the frame, the whole environment and architecture visible, layered depth"
   action_shot: "dynamic action composition, readable motion, grounded anatomy"
   over_shoulder: "over-the-shoulder shot, conversation framing"
   insert: "detailed insert shot of an object, macro detail"
