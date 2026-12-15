@@ -2,8 +2,9 @@
 
 Biến chương truyện chữ tiếng Việt (tiên hiệp, tu tiên, trọng sinh, hệ thống...) thành video phong cách **donghua 3D Trung Quốc điện ảnh** hoàn chỉnh:
 - phong cách vẽ mặc định **`donghua_3d`** (da sứ PBR, hán phục thêu kim tuyến, trâm ngọc pha lê như *Thế Giới Hoàn Mỹ / Đấu La Đại Lục*; vẫn giữ `anime_cn`, `3d_donghua`, `cinematic_realistic`, `ink_painting`);
-- giọng đọc **VieNeu-TTS v3 Turbo (48 kHz)** với narrator mặc định **Ngọc Huyền** và chế độ **khóa giọng riêng từng nhân vật** (`per_character`) trong Story Bible (OmniVoice làm dự phòng);
-- giữ đồng nhất **nhân vật, trang phục theo chương, địa điểm, đạo cụ** qua tối đa 3 ảnh tham chiếu (mặt → trang phục → bối cảnh) và nhép miệng S2V tách riêng track người nói;
+- giọng đọc **VieNeu-TTS v3 Turbo (48 kHz)** dùng **1 giọng duy nhất mặc định (`voice_mode: single`)** với narrator **Ngọc Huyền** cho toàn bộ bộ truyện cả dẫn truyện lẫn thoại (vẫn giữ `--voice-mode per_character` làm tùy chọn, OmniVoice làm dự phòng);
+- **biên tập chi tiết cấp shot (2–6 giây/shot)** bám sát timeline audio: mỗi lời thoại có shot riêng quay người nói (trung/cận cảnh + S2V nhép miệng), lời dẫn có shot hành động/cận đồ vật/toàn cảnh đúng nội dung câu, shot > 5 giây tự tách keyframe mới;
+- giữ đồng nhất **nhân vật (nam tính rõ ràng cho nhân vật nam, kiểm tra giới tính khi casting), trang phục theo chương, địa điểm, đạo cụ** qua tối đa 3 ảnh tham chiếu làm mới ngay sau casting (cảnh đôi: slot 1 nhân vật trái, slot 2 nhân vật phải, slot 3 bối cảnh/trang phục);
 - hỗ trợ **pod chỉ dùng Container Disk** (không cần network volume): trạng thái bền vững (`bible`, `refs`, voice map, `.done`, tóm tắt chương) tự động đồng bộ qua Google Drive (`_state/`);
 - **chế độ pilot (`--max-scenes N`)**: dựng thử trọn luồng N cảnh đầu mỗi chương (`Chuong_0001_pilot.mp4`), upload thẳng lên Drive mà không đánh dấu `.done`.
 
@@ -18,10 +19,10 @@ Chạy hoàn toàn bằng terminal trên RunPod.
 | Đồng bộ state đầu phiên | Kéo trạng thái bền vững từ Google Drive (`AI_Video_Studio/<Tên truyện>/_state/`) và nạp lại Story Bible / ảnh mẫu / `.done` | bỏ qua khi chạy lần đầu hoặc dùng `--no-state-sync` |
 | Phân tích bộ truyện | LLM đọc 3 chương đầu, chọn **thể loại + chủ đề + thời đại**, bộ truyện mới mặc định phong cách **`donghua_3d`**, ghi vào `series.yaml` | dùng từ khóa nếu LLM lỗi |
 | Story Bible & phân vai thoại | Quét **nhân vật** (ngoại hình cố định, tuổi, vai trò, trang phục theo chương), **địa điểm**, **đạo cụ (`props.json`)**; gắn `speaker_id` & `kind` cho từng chunk thoại/suy nghĩ/hệ thống | gộp bí danh, giữ ngoại hình ổn định, tóm tắt liên chương (`chapter_summaries.json`) |
-| Đạo diễn | Chia cảnh ~10 giây như phim, cắt cảnh theo lượt thoại / chuyển thời gian / chuyển địa điểm; 2–4 nhịp hành động mỗi cảnh, luân phiên góc máy rộng/trung/cận | thử lại lô nhỏ hơn; cảnh lỗi được ghi trong báo cáo |
-| Giọng đọc | **VieNeu-TTS v3 Turbo** chạy trong `/opt/vieneu-venv` (48 kHz): narrator **Ngọc Huyền**, tự khóa preset thật theo `(giới tính, tuổi, vai trò)` cho nhân vật chính/phụ (`per_character`), hoặc dùng `--voice-mode single` | **PhoWhisper nghe lại** theo lô, bỏ qua tên riêng Hán-Việt & glossary; sai > 15% thì đọc lại (tối đa 3 lần) |
-| Casting | Vẽ 3 ảnh chân dung cho nhân vật quan trọng; model thị giác chọn ảnh tốt nhất làm ảnh mẫu rồi đẩy ngay lên Drive `_state/` | — |
-| Vẽ ảnh | **Qwen-Image-Edit** nhận tối đa **3 ảnh tham chiếu theo thứ tự** (1: mặt nhân vật, 2: trang phục chương, 3: địa điểm) | **model thị giác kiểm** đa ảnh (so với ảnh mẫu), trả chỉ dẫn sửa prompt (`repair_directives`) và vẽ lại nếu lỗi |
+| Đạo diễn (biên tập chi tiết) | Chia cảnh rồi tách thành các **shot 2–6 giây** bám timeline audio: thoại quay riêng người nói (trung/cận cảnh, có thể kèm shot phản ứng người nghe), dẫn truyện mô tả hành động đầu→cuối cụ thể, giữ nguyên trang phục/bối cảnh liên tục; shot > 5 giây tự tách keyframe mới | thử lại lô nhỏ hơn; dự phòng tự động; `--max-scenes N` đếm theo cảnh và render toàn bộ shot của N cảnh đó |
+| Giọng đọc | **VieNeu-TTS v3 Turbo** chạy trong `/opt/vieneu-venv` (48 kHz): mặc định **1 giọng Ngọc Huyền (`single`)** cho toàn bộ chương (cả dẫn truyện và thoại); bật đa giọng khi cần bằng `--voice-mode per_character` | **PhoWhisper nghe lại** theo lô, bỏ qua tên riêng Hán-Việt & glossary; sai > 15% thì đọc lại (tối đa 3 lần) |
+| Casting | Vẽ 3 ảnh chân dung cho nhân vật quan trọng (tăng cường đặc trưng nam tính cho nhân vật nam); VLM **kiểm tra giới tính** và loại ứng viên sai giới tính trước khi chọn ảnh mẫu | tự vẽ lại nếu toàn bộ ứng viên sai giới tính; đẩy ngay lên Drive `_state/` |
+| Vẽ ảnh | **Qwen-Image-Edit** làm mới tối đa **3 ảnh tham chiếu sau casting** đúng thứ tự slot (cảnh đôi: 1 mặt trái, 2 mặt phải, 3 bối cảnh/trang phục; cảnh đơn: 1 mặt, 2 trang phục, 3 bối cảnh) | **VLM kiểm** trùng lặp khuôn mặt/clone, thiếu/thừa nhân vật, khớp ảnh mẫu và tự vẽ lại nếu lỗi |
 | Chuyển động | **Mọi cảnh** đều chuyển động bằng Wan 2.2 (tùy chọn nối tiếp FLF2V `--continuation` hoặc neo lại ảnh gốc `--reanchor`). Cảnh nhân vật nói thoại một mình dùng **Wan 2.2 S2V** với track audio tách đúng một người nói (16 kHz) | clip lỗi lùi về I2V, cuối cùng là Ken Burns; xuất `.manifest.json` tái lập |
 | Dựng phim & đóng gói | Crossfade, phụ đề 2 dòng, watermark, nhạc nền tự nhỏ đi khi có lời, chuẩn âm lượng −16 LUFS; ghép tập và đẩy lên Drive, đồng bộ `_state/` sau mỗi chương và cuối phiên | chế độ pilot xuất `Chuong_XXXX_pilot.mp4` không đánh dấu `.done` |
 
@@ -114,7 +115,7 @@ Tiến độ: `bash run.sh status <du_an>` hoặc `tail -f /root/run.log`. Chi t
 bash run.sh status ten_bo_truyen                                       # tiến độ, số nhân vật/ảnh mẫu/khóa giọng/đạo cụ
 bash run.sh run ten_bo_truyen --chapters 1 --max-scenes 3              # pilot 3 cảnh đầu -> Chuong_0001_pilot.mp4 (không .done)
 bash run.sh run ten_bo_truyen --chapters 1-3                           # chỉ chạy chương 1-3
-bash run.sh run ten_bo_truyen --voice-mode single                      # đọc 1 giọng Ngọc Huyền (mặc định: per_character)
+bash run.sh run ten_bo_truyen --voice-mode per_character               # bật đa giọng theo nhân vật (mặc định: single = chỉ Ngọc Huyền)
 bash run.sh run ten_bo_truyen --tts-backend omnivoice                  # chuyển sang OmniVoice dự phòng
 bash run.sh run ten_bo_truyen --no-state-sync                          # tắt pull/push _state với Drive (chạy offline)
 bash run.sh run ten_bo_truyen --continuation --reanchor                # bật FLF2V / neo lại ảnh gốc cho motion
@@ -271,7 +272,7 @@ Muốn cố định cấu hình thì đặt `quality.auto: false`. Các ngưỡn
 
 ## Tùy chỉnh thường gặp
 
-- **Giọng đọc:** mặc định dùng **VieNeu-TTS v3 Turbo** (`Ngọc Huyền` narrator + `per_character` tự khóa preset theo nhân vật). Có thể đổi chế độ bằng `--voice-mode single` hoặc khai báo `voice.overrides` trong `series.yaml`. Nếu muốn clone giọng bằng OmniVoice, dùng `--tts-backend omnivoice` kèm file wav 6–10 giây qua lệnh `voice`.
+- **Giọng đọc:** mặc định dùng **VieNeu-TTS v3 Turbo** chế độ **`single`** — **1 giọng duy nhất Ngọc Huyền** cho toàn bộ bộ truyện (cả dẫn truyện lẫn thoại, kể cả khi `characters.json` cũ có `voice_id`). Nếu muốn đa giọng theo nhân vật, thêm `--voice-mode per_character` (hoặc `voice.mode: per_character` + `voice.overrides` trong `series.yaml`). Dùng OmniVoice dự phòng bằng `--tts-backend omnivoice`.
 - **Phong cách vẽ:** bộ truyện mới mặc định `donghua_3d` (donghua tiên hiệp 3D). Có thể đổi `art_style` trong `series.yaml` sang `anime_cn`, `3d_donghua`, `cinematic_realistic`, hoặc `ink_painting`.
 - **Nhạc nền:** chép mp3 vào `assets/bgm/<mood>/`. Các mood theo thể loại: `epic_chinese`, `nostalgic`, `modern_drama`, `guzheng_drama`, `dark_tension`, `horror`, `electronic_epic`.
 - **Nhân vật / đạo cụ vẽ sai:** sửa `bible/characters.json`, `bible/props.json` hoặc thay ảnh trong `refs/`, rồi chạy lại (hoặc `sync <du_an> push`). Tool chỉ làm lại phần bị ảnh hưởng.

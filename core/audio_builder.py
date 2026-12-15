@@ -82,10 +82,15 @@ class AudioBuilder:
         voice_resolver: Optional[Any] = None,
         registry: Optional[Any] = None,
     ) -> str:
-        if chunk.get("voice"):
-            return str(chunk["voice"])
         resolver = voice_resolver if voice_resolver is not None else self.voice_resolver
         default_voice = self._default_voice()
+        # Chế độ single: TUYỆT ĐỐI chỉ dùng giọng narrator (Ngọc Huyền), bỏ qua mọi voice_id đã lưu hay chunk["voice"].
+        if getattr(resolver, "mode", None) == "single":
+            return str(getattr(resolver, "narrator_voice", None) or default_voice)
+        if resolver is None and str(self.cfg.get("voice_mode") or "").strip().lower() == "single":
+            return str(self.cfg.get("narrator_voice") or default_voice)
+        if chunk.get("voice"):
+            return str(chunk["voice"])
         speaker_id = chunk.get("speaker_id") or None
         kind = str(chunk.get("kind") or "narration").strip().lower()
 

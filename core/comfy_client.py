@@ -304,15 +304,35 @@ class ImageGenerator:
         )
 
     # ------------------------------------------------------------ generate
-    def generate(self, positive: str, negative: str, seed: int, output_path: str, refs: Optional[List[str]] = None) -> str:
+    def generate(
+        self,
+        positive: str,
+        negative: str,
+        seed: int,
+        output_path: str,
+        refs: Optional[List[str]] = None,
+        ref_roles: Optional[List[str]] = None,
+    ) -> str:
         if not self.active_workflow:
             self.prepare()
-        refs = [r for r in (refs or []) if r and os.path.exists(r)]
-        if refs and self.edit_enabled:
+        raw_refs = list(refs or [])
+        raw_roles = list(ref_roles or [])
+        paired = []
+        for idx, ref in enumerate(raw_refs):
+            if ref and os.path.exists(ref):
+                role = raw_roles[idx] if idx < len(raw_roles) else ""
+                paired.append((ref, role))
+        paired = paired[:3]
+        if paired and self.edit_enabled:
             try:
-                uploaded = [self.comfy.upload_image(r) for r in refs[:3]]
+                uploaded = [self.comfy.upload_image(r) for r, _ in paired]
+                uploaded_roles = [role for _, role in paired if role]
                 name = str(self.cfg.get("edit_workflow"))
-                edit_positive = self._edit_prompt(positive, len(uploaded))
+                edit_positive = self._edit_prompt(
+                    positive,
+                    len(uploaded),
+                    ref_roles=uploaded_roles if len(uploaded_roles) == len(uploaded) else None,
+                )
                 graph = self._graph(name, self._values(name, edit_positive, negative, seed, uploaded))
                 return self.comfy.run(graph, output_path)
             except Exception as exc:
@@ -327,13 +347,23 @@ class ImageGenerator:
         return self.comfy.run(graph, output_path)
 
     @staticmethod
-    def _edit_prompt(positive: str, count: int) -> str:
-        roles = [
-            "picture 1 = character identity and face; preserve identity and hairstyle",
-            "picture 2 = exact outfit and accessories; preserve garment design and colors",
-            "picture 3 = location and composition; preserve the environment cues",
-        ][:max(0, min(3, count))]
-        lead = "Use the supplied references with these roles: " + "; ".join(roles) + "."
+    def _edit_prompt(positive: str, count: int, ref_roles: Optional[List[str]] = None) -> str:
+        n = max(0, min(3, count))
+        if ref_roles:
+            roles = []
+            for idx, raw_role in enumerate(ref_roles[:n], start=1):
+                # Đảm bảo số thứ tự "picture N =" luôn khớp đúng slot ảnh đã upload.
+                text = str(raw_role).strip()
+                if text.lower().startswith("picture ") and "=" in text:
+                    text = text.split("=", 1)[1].strip()
+                roles.append(f"picture {idx} = {text}")
+        else:
+            roles = [
+                "picture 1 = character identity and face; preserve identity and hairstyle",
+                "picture 2 = exact outfit and accessories; preserve garment design and colors",
+                "picture 3 = location and composition; preserve the environment cues",
+            ][:n]
+        lead = "Use the supplied references with these exact slot roles: " + "; ".join(roles) + "."
         return f"{lead} Create a new cinematic frame. Scene: {positive}"
 
     # ---------------------------------------------------------------- SDXL

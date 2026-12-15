@@ -266,15 +266,16 @@ class Studio:
             mode = str(
                 self.opt.get("voice_mode")
                 or series_voice.get("mode")
-                or self.cfg.get("tts", {}).get("voice_mode", "per_character")
-            )
-            overrides = dict(series_voice.get("overrides") or {})
+                or self.cfg.get("tts", {}).get("voice_mode", "single")
+            ).strip().lower()
+            overrides = {} if mode == "single" else dict(series_voice.get("overrides") or {})
             narrator = str(self.cfg.get("tts", {}).get("narrator_voice") or NARRATOR_VOICE)
             return {
                 "ref_audio": None,
                 "ref_text": None,
                 "fp": fingerprint("vieneu", narrator, mode),
                 "mode": mode,
+                "narrator": narrator,
                 "overrides": overrides,
             }
         voice = series_voice
@@ -447,20 +448,15 @@ class Studio:
         self.project.save_chapter_state(number, state)
         if self.until == "direct":
             return
-        compiled = director.compile(directed, number, lambda idx: self.project.scene_override(number, idx))
-        prompts_name = f"prompts_pilot_{len(compiled)}.json" if self.pilot_mode else "prompts.json"
-        write_json(os.path.join(work, prompts_name), [
-            {k: s.get(k) for k in ("index", "text", "positive", "negative", "motion_prompt", "reference_images", "seed")}
-            for s in compiled
-        ])
 
         # ---------------- 2. giọng đọc
+        scene_count = len(directed)
         if self.pilot_mode:
-            pilot_chunk_ids = {cid for s in compiled for cid in s["chunk_ids"]}
+            pilot_chunk_ids = {cid for s in directed for cid in s["chunk_ids"]}
             audio_chunks = [c for c in chunks if c["id"] in pilot_chunk_ids]
-            audio_wav = os.path.join(work, "audio", f"chapter_pilot_{len(compiled)}.wav")
-            timeline_path = os.path.join(work, "audio", f"timeline_pilot_{len(compiled)}.json")
-            ass_target = os.path.join(work, "render_pilot", f"subs_pilot_{len(compiled)}.ass")
+            audio_wav = os.path.join(work, "audio", f"chapter_pilot_{scene_count}.wav")
+            timeline_path = os.path.join(work, "audio", f"timeline_pilot_{scene_count}.json")
+            ass_target = os.path.join(work, "render_pilot", f"subs_pilot_{scene_count}.ass")
         else:
             audio_chunks = chunks
             audio_wav = os.path.join(work, "audio", "chapter.wav")
@@ -476,9 +472,10 @@ class Studio:
             presets = self.tts.list_voices()
             caster = VoiceCaster(
                 presets,
-                mode=voice.get("mode", "per_character"),
+                mode=voice.get("mode", "single"),
                 overrides=voice.get("overrides"),
                 accent_pool=str(self.cfg.get("tts", {}).get("accent_pool", "north_first")),
+                narrator_voice=voice.get("narrator"),
             )
             if caster.mode == "per_character":
                 before_voices = {cid: self.chars.get_voice(cid) for cid in self.chars.characters}
@@ -520,16 +517,34 @@ class Studio:
             ass_path = SubtitleGenerator(subtitle_cfg, tuple(self.cfg.get("video", {}).get("resolution", [1920, 1080]))).generate(
                 timeline, ass_target
             )
+
+        # Căn từng shot theo timeline audio thực tế và tách shot > 5s thành nhiều keyframe mới.
+        aligned_shots = director.align_shots_to_timeline(directed, timeline, number)
+        compiled = director.compile(aligned_shots, number, lambda idx: self.project.scene_override(number, idx))
         durations = self._scene_durations(compiled, timeline)
+        log(f"Biên tập chi tiết: {scene_count} cảnh -> {len(compiled)} shot (trung bình {timeline['total_duration_sec'] / max(1, len(compiled)):.1f}s/shot).", "Đạo diễn")
         if self.until == "audio":
             return
 
-        # ---------------- 3. ảnh + casting + QA
+        # ---------------- 3. ảnh + casting + làm mới ảnh tham chiếu + QA
         self.require("comfy")
         self.free_gpu(keep="comfy")
         self._casting(compiled, number)
-        compiled = director.compile(directed, number, lambda idx: self.project.scene_override(number, idx))
-        self._render_images(compiled, number, work, state)
+        compiled = director.compile(aligned_shots, number, lambda idx: self.project.scene_override(number, idx))
+        director.refresh_references(compiled, number)
+        prompts_name = f"prompts_pilot_{scene_count}.json" if self.pilot_mode else "prompts.json"
+        write_json(os.path.join(work, prompts_name), [
+            {
+                k: s.get(k)
+                for k in (
+                    "index", "scene_index", "shot_in_scene", "start_ms", "end_ms", "duration",
+                    "text", "positive", "negative", "motion_prompt", "speech_prompt",
+                    "reference_images", "reference_roles", "speaker_id", "seed",
+                )
+            }
+            for s in compiled
+        ])
+        self._render_images(compiled, number, work, state, director=director)
         if self.until == "images":
             self._outputs(number, title, compiled, durations, timeline, state, work, suffix="_pilot" if self.pilot_mode else "")
             return
@@ -569,13 +584,13 @@ class Studio:
             for scene in compiled:
                 visual.append(
                     {
-                        "image": os.path.join(work, "images", f"scene_{scene['index']:04d}.png"),
+                        "image": self._shot_image_path(work, scene),
                         "clip": clips.get(scene["index"]),
                         "duration": durations[scene["index"]],
                         "kb_mode": renderer.pick_kb_mode(scene["seed"], scene["meta"].get("shot_type", "")),
                     }
                 )
-            log(f"Dựng video {format_duration(timeline['total_duration_sec'])} ({len(visual)} cảnh)...", "Render")
+            log(f"Dựng video {format_duration(timeline['total_duration_sec'])} ({len(visual)} shot)...", "Render")
             renderer.render_chapter(
                 visual, audio_wav, ass_path, out, render_dir,
                 timeline["total_duration_sec"], self.series.get("watermark", ""), bgm,
@@ -599,17 +614,36 @@ class Studio:
                 state[uploaded_key] = True
                 self.project.save_chapter_state(number, state)
 
+    @staticmethod
+    def _shot_stem(shot: Dict[str, Any]) -> str:
+        sc_idx = int(shot.get("scene_index", shot["index"]))
+        sh_in = int(shot.get("shot_in_scene", 1))
+        return f"scene_{sc_idx:04d}_shot_{sh_in:02d}"
+
+    @classmethod
+    def _shot_image_path(cls, work: str, shot: Dict[str, Any]) -> str:
+        return os.path.join(work, "images", f"{cls._shot_stem(shot)}.png")
+
+    @classmethod
+    def _shot_clip_path(cls, work: str, shot: Dict[str, Any]) -> str:
+        return os.path.join(work, "motion", f"{cls._shot_stem(shot)}.mp4")
+
     def _restore_chunk_attribution(self, chunks: List[Dict[str, Any]], directed: List[Dict[str, Any]]) -> None:
-        """Khôi phục speaker_id/kind từ scenes.json đã cache vào chunks để giữ cache audio nhất quán."""
+        """Khôi phục speaker_id/kind từ scenes.json (gồm cả shots) đã cache vào chunks để giữ cache audio nhất quán."""
         by_id: Dict[Any, Dict[str, Any]] = {}
         scene_speaker_by_chunk: Dict[Any, Optional[str]] = {}
         for scene in directed:
-            scene_spk = (scene.get("meta") or {}).get("speaker_id")
-            for cid in scene.get("chunk_ids") or []:
-                if scene_spk:
-                    scene_speaker_by_chunk[cid] = scene_spk
+            items = scene.get("shots") if isinstance(scene.get("shots"), list) and scene.get("shots") else [scene]
+            for item in items:
+                item_spk = (item.get("meta") or {}).get("speaker_id")
+                for cid in item.get("chunk_ids") or []:
+                    if item_spk:
+                        scene_speaker_by_chunk[cid] = item_spk
+                for cached_chunk in item.get("audio_chunks") or []:
+                    if isinstance(cached_chunk, dict) and "id" in cached_chunk:
+                        by_id[cached_chunk["id"]] = cached_chunk
             for cached_chunk in scene.get("audio_chunks") or []:
-                if isinstance(cached_chunk, dict) and "id" in cached_chunk:
+                if isinstance(cached_chunk, dict) and "id" in cached_chunk and cached_chunk["id"] not in by_id:
                     by_id[cached_chunk["id"]] = cached_chunk
         for chunk in chunks:
             saved = by_id.get(chunk["id"])
@@ -630,7 +664,9 @@ class Studio:
 
     @staticmethod
     def _scene_windows(compiled: List[Dict[str, Any]], timeline: Dict[str, Any]) -> Dict[int, tuple]:
-        """Mốc (bắt đầu, kết thúc) ms của từng cảnh trên trục thời gian audio chương."""
+        """Mốc (bắt đầu, kết thúc) ms của từng shot/cảnh trên trục thời gian audio chương."""
+        if compiled and all("start_ms" in s and "end_ms" in s for s in compiled):
+            return {s["index"]: (float(s["start_ms"]), float(s["end_ms"])) for s in compiled}
         durations = Studio._scene_durations(compiled, timeline)
         windows: Dict[int, tuple] = {}
         cursor = 0.0
@@ -642,6 +678,11 @@ class Studio:
 
     @staticmethod
     def _scene_durations(compiled: List[Dict[str, Any]], timeline: Dict[str, Any]) -> Dict[int, float]:
+        if compiled and all("start_ms" in s and "end_ms" in s for s in compiled):
+            return {
+                s["index"]: max(0.6, (float(s["end_ms"]) - float(s["start_ms"])) / 1000.0)
+                for s in compiled
+            }
         starts = {c["id"]: c["start_ms"] for c in timeline["chunks"]}
         total_ms = timeline["total_duration_ms"]
         scene_starts = []
@@ -660,40 +701,78 @@ class Studio:
         return durations
 
     # ============================================================ casting
+    def _casting_prompts(self, cid: str, number: int, strict_retry: bool = False) -> tuple:
+        gender = self.chars.get_gender(cid)
+        identity = self.chars.get_character_prompt(cid, number)
+        if gender == "male":
+            lead = (
+                "male character reference portrait, single masculine man, front view, head and shoulders, "
+                "looking at camera, calm confident expression, plain soft studio background, even lighting"
+            )
+            if strict_retry:
+                lead += ", unmistakably male face, angular masculine jaw, broad shoulders, flat chest, no femininity"
+        elif gender == "female":
+            lead = (
+                "female character reference portrait, single woman, front view, head and shoulders, "
+                "looking at camera, gentle neutral expression, plain soft studio background, even lighting"
+            )
+        else:
+            lead = (
+                "character reference portrait, single person, front view, head and shoulders, "
+                "looking at camera, neutral expression, plain soft studio background, even lighting"
+            )
+        positive = ", ".join(p for p in (
+            lead,
+            identity,
+            self.series.get("era_en") or self.style.get("world_en", ""),
+            self.art.get("positive", ""),
+        ) if p)
+        gender_neg = self.chars.get_gender_negative([cid])
+        negative = ", ".join(p for p in (
+            self.art.get("negative", ""),
+            self.style.get("negative", ""),
+            self.style.get("anatomy_negative", ""),
+            "duplicate person, twins, clone, same face twice",
+            gender_neg,
+            (self.style.get("population_negative") or {}).get("single", ""),
+            "profile view, back view, hands covering face",
+        ) if p)
+        return positive, negative
+
     def _casting(self, compiled: List[Dict[str, Any]], number: int) -> None:
         ccfg = self.cfg.get("casting", {})
         if not ccfg.get("enabled", True):
             return
         counts: Dict[str, int] = {}
+        speakers: Set[str] = set()
         for scene in compiled:
-            for cid in scene["meta"]["visible_character_ids"]:
+            vis = list(scene["meta"].get("visible_character_ids") or [])
+            spk = scene.get("speaker_id") or scene["meta"].get("speaker_id")
+            if spk:
+                speakers.add(spk)
+                if spk not in vis:
+                    vis.append(spk)
+            for cid in vis:
                 counts[cid] = counts.get(cid, 0) + 1
-        ordered = sorted(counts, key=lambda c: -counts[c])
+        ordered = sorted(counts, key=lambda c: (-counts[c], c not in speakers))
+        min_scenes = int(ccfg.get("min_scenes", 2))
         targets = [
             c for c in self.chars.casting_candidates(ordered, int(ccfg.get("min_mentions", 2)))
-            if counts.get(c, 0) >= int(ccfg.get("min_scenes", 2))
+            if counts.get(c, 0) >= min_scenes
+            or self.chars.get_role(c) in ("main", "support")
+            or c in speakers
         ][: int(ccfg.get("max_per_chapter", 6))]
         if not targets:
             return
         log(f"Casting ảnh mẫu cho {len(targets)} nhân vật: {', '.join(targets)}", "Casting")
         images = self.images()
+        n_candidates = max(1, int(ccfg.get("candidates", 3)))
         candidates: Dict[str, List[str]] = {}
         for cid in targets:
-            identity = self.chars.get_character_prompt(cid, number)
-            positive = ", ".join(p for p in (
-                "character reference portrait, single person, front view, head and shoulders, looking at camera, "
-                "neutral expression, plain soft studio background, even lighting",
-                identity,
-                self.series.get("era_en") or self.style.get("world_en", ""),
-                self.art.get("positive", ""),
-            ) if p)
-            negative = ", ".join(p for p in (
-                self.art.get("negative", ""), self.style.get("negative", ""), self.style.get("anatomy_negative", ""),
-                (self.style.get("population_negative") or {}).get("single", ""), "profile view, back view, hands covering face",
-            ) if p)
+            positive, negative = self._casting_prompts(cid, number)
             folder = os.path.join(self.project.refs_dir, cid)
             paths = []
-            for k in range(max(1, int(ccfg.get("candidates", 3)))):
+            for k in range(n_candidates):
                 out = os.path.join(folder, f"candidate_{k + 1}.png")
                 seed = self.chars.get_seed(cid) + k * 101
                 try:
@@ -703,44 +782,131 @@ class Studio:
                     log(f"Casting {cid} ứng viên {k + 1} lỗi: {exc}", "Casting")
             if paths:
                 candidates[cid] = paths
+
         qa = ImageQA(self.ollama, self.cfg.get("qa", {}), self.style, self.series)
         use_qa = qa.available()
+
+        def evaluate_candidates(cid: str, paths: List[str]) -> tuple:
+            expected_gender = self.chars.get_gender(cid)
+            valid_scored = []
+            rejected_scored = []
+            fake_scene = {
+                "meta": {
+                    "population_mode": "single",
+                    "subject_en": "portrait of " + self.chars.get_character_prompt(cid, number),
+                }
+            }
+            for p in paths:
+                gender_ok = True
+                if expected_gender in ("male", "female"):
+                    gcheck = qa.check_gender(p, expected_gender)
+                    if not gcheck.get("ok", True):
+                        gender_ok = False
+                        log(
+                            f"Casting {cid}: loại ảnh {os.path.basename(p)} vì sai giới tính "
+                            f"(cần {expected_gender}, VLM thấy {gcheck.get('detected_gender')}).",
+                            "Casting",
+                        )
+                score = 10.0
+                if len(paths) > 1 or not gender_ok:
+                    review = qa.review(p, fake_scene)
+                    score = float(review.get("score", 0)) - (5.0 if not review.get("ok", True) else 0.0)
+                if gender_ok:
+                    valid_scored.append((score, p))
+                else:
+                    rejected_scored.append((score, p))
+            return valid_scored, rejected_scored
+
         if use_qa:
             self.free_gpu(keep="ollama")
+        chosen: Dict[str, str] = {}
+        retry_ids: List[str] = []
+        fallback_best: Dict[str, str] = {}
         for cid, paths in candidates.items():
-            best = paths[0]
-            if use_qa and len(paths) > 1:
-                best_score = -1.0
-                fake_scene = {"meta": {"population_mode": "single", "subject_en": "portrait of " + self.chars.get_character_prompt(cid, number)}}
-                for p in paths:
-                    review = qa.review(p, fake_scene)
-                    score = review.get("score", 0) - (5 if not review.get("ok", True) else 0)
-                    if score > best_score:
-                        best, best_score = p, score
+            if not use_qa:
+                chosen[cid] = paths[0]
+                continue
+            valid, rejected = evaluate_candidates(cid, paths)
+            if valid:
+                chosen[cid] = max(valid, key=lambda x: x[0])[1]
+            else:
+                retry_ids.append(cid)
+                fallback_best[cid] = max(rejected, key=lambda x: x[0])[1] if rejected else paths[0]
+
+        # Nếu toàn bộ ứng viên bị loại vì sai giới tính -> vẽ lại 1 lượt với prompt nam tính/nữ tính tăng cường.
+        if retry_ids and use_qa:
+            self.ollama.unload_all()
+            self.free_gpu(keep="comfy")
+            retry_candidates: Dict[str, List[str]] = {}
+            for cid in retry_ids:
+                log(f"Casting {cid}: vẽ lại ứng viên vì các ứng viên trước sai giới tính.", "Casting")
+                positive, negative = self._casting_prompts(cid, number, strict_retry=True)
+                folder = os.path.join(self.project.refs_dir, cid)
+                paths = []
+                for k in range(n_candidates):
+                    out = os.path.join(folder, f"candidate_retry_{k + 1}.png")
+                    seed = self.chars.get_seed(cid) + 5003 + k * 211
+                    try:
+                        images.generate(positive, negative, seed, out)
+                        paths.append(out)
+                    except Exception as exc:
+                        log(f"Casting retry {cid} ứng viên {k + 1} lỗi: {exc}", "Casting")
+                if paths:
+                    retry_candidates[cid] = paths
+            if retry_candidates:
+                self.free_gpu(keep="ollama")
+                for cid, paths in retry_candidates.items():
+                    valid, rejected = evaluate_candidates(cid, paths)
+                    if valid:
+                        chosen[cid] = max(valid, key=lambda x: x[0])[1]
+                    else:
+                        log(f"Casting {cid}: vẫn chưa đạt kiểm tra giới tính sau retry, tạm dùng ứng viên điểm cao nhất.", "Cảnh báo")
+                        chosen[cid] = max(rejected, key=lambda x: x[0])[1] if rejected else fallback_best[cid]
+            for cid in retry_ids:
+                chosen.setdefault(cid, fallback_best[cid])
+
+        for cid, best in chosen.items():
             ref = os.path.join(self.project.refs_dir, cid, "ref.png")
             shutil.copyfile(best, ref)
             self.chars.set_reference_image(cid, os.path.relpath(ref, self.project.root).replace(os.sep, "/"))
             log(f"Ảnh mẫu {cid}: {ref}", "Casting")
         self.chars.save()
-        if candidates:
+        if chosen:
             self._push_state("casting ảnh mẫu")
         if use_qa:
             self.ollama.unload_all()
 
     # ============================================================== images
-    def _render_images(self, compiled: List[Dict[str, Any]], number: int, work: str, state: Dict[str, Any]) -> None:
+    def _render_images(
+        self,
+        compiled: List[Dict[str, Any]],
+        number: int,
+        work: str,
+        state: Dict[str, Any],
+        director: Optional[SceneDirector] = None,
+    ) -> None:
         images = self.images()
         qa_cfg = self.cfg.get("qa", {})
         records: Dict[str, Any] = state.setdefault("images", {})
         redo = self.redo_scenes.get(number, set())
         settings = images.settings_fingerprint()
 
+        # Luôn tính/làm mới ảnh tham chiếu ngay lúc vẽ ảnh (sau casting) để mọi nhân vật đã cast luôn có ref!
+        ref_director = director if director is not None else self.director()
+        ref_director.refresh_references(compiled, number)
+
         def image_path(scene: Dict[str, Any]) -> str:
-            return os.path.join(work, "images", f"scene_{scene['index']:04d}.png")
+            return self._shot_image_path(work, scene)
 
         def scene_fp(scene: Dict[str, Any]) -> str:
-            return fingerprint(scene["positive"], scene["negative"], scene["seed"],
-                               [file_fingerprint(r) for r in scene["reference_images"]], settings)
+            return fingerprint(
+                scene["positive"],
+                scene["negative"],
+                scene["seed"],
+                [(r, file_fingerprint(r)) for r in scene["reference_images"]],
+                scene.get("reference_roles") or [],
+                settings,
+            )
 
         def draw(scene: Dict[str, Any], attempt: int, repair: Optional[Dict[str, Any]] = None) -> None:
             seed = scene["seed"] + attempt * 1009
@@ -753,7 +919,14 @@ class Studio:
                     positive = f"{positive}, {add_pos}"
                 if add_neg:
                     negative = f"{negative}, {add_neg}"
-            images.generate(positive, negative, seed, image_path(scene), scene["reference_images"])
+            if isinstance(images, ImageGenerator):
+                images.generate(
+                    positive, negative, seed, image_path(scene),
+                    refs=scene["reference_images"],
+                    ref_roles=scene.get("reference_roles"),
+                )
+            else:
+                images.generate(positive, negative, seed, image_path(scene), scene["reference_images"])
 
         todo = []
         fps: Dict[str, str] = {}
@@ -761,7 +934,8 @@ class Studio:
             key = str(scene["index"])
             rec = records.get(key)
             fp = fps[key] = scene_fp(scene)
-            if "images" in self.force or scene["index"] in redo or not rec or rec.get("fp") != fp or not os.path.exists(image_path(scene)):
+            is_redo = scene["index"] in redo or scene.get("scene_index") in redo
+            if "images" in self.force or is_redo or not rec or rec.get("fp") != fp or not os.path.exists(image_path(scene)):
                 todo.append(scene)
                 records.pop(key, None)   # chỉ ghi lại sau khi vẽ xong (dừng giữa chừng không bị coi là đã vẽ)
 
@@ -893,7 +1067,7 @@ class Studio:
         ccfg = dict(mcfg.get("continuity") or {})
         cont_enabled = bool(ccfg.get("enabled", False)) or bool(self.opt.get("continuation", False))
         flf_enabled = bool(ccfg.get("first_last_frame", False)) or bool(self.opt.get("continuation", False))
-        default_reanchor = bool(ccfg.get("reanchor_each_clip", False)) or bool(self.opt.get("reanchor", False))
+        default_reanchor = bool(ccfg.get("reanchor_each_clip", True)) or bool(self.opt.get("reanchor", False))
         flf_node = str(ccfg.get("first_last_node") or "WanFirstLastFrameToVideo")
 
         prev_index_map: Dict[int, Optional[int]] = {}
@@ -907,7 +1081,10 @@ class Studio:
         for index in chosen:
             scene = by_index[index]
             seconds = durations[index]
-            override = self.project.scene_override(number, index)
+            sc_idx = int(scene.get("scene_index", index))
+            sc_ov = self.project.scene_override(number, sc_idx)
+            sh_ov = self.project.shot_override(number, index)
+            override = {**sc_ov, **sh_ov}
             speech: List[tuple] = []
             use_speaker_track = False
             if lipsync and scene.get("speaker_id") and scene["meta"].get("population_mode") == "single":
@@ -922,14 +1099,15 @@ class Studio:
                 if not speech and not has_speaker_tracks:
                     speech = [times[i] for i in scene["chunk_ids"] if i in dialogue_ids and i in times]
             mode = "s2v" if speech else "i2v"
-            clip = os.path.join(work, "motion", f"scene_{index:04d}.mp4")
+            clip = self._shot_clip_path(work, scene)
             img = state.get("images", {}).get(str(index), {})
 
             shot_reanchor = bool(override["reanchor"]) if "reanchor" in override else default_reanchor
-            is_continuation = bool(override.get("continuation") or scene["meta"].get("continuation"))
+            scene_cont = bool(sc_ov.get("continuation")) and int(scene.get("shot_in_scene", 1)) == 1
+            is_continuation = bool(sh_ov.get("continuation") or scene_cont or scene["meta"].get("continuation"))
             p_idx = prev_index_map.get(index)
-            prev_image = os.path.join(work, "images", f"scene_{p_idx:04d}.png") if p_idx is not None else ""
-            cur_image = os.path.join(work, "images", f"scene_{index:04d}.png")
+            prev_image = self._shot_image_path(work, by_index[p_idx]) if p_idx is not None else ""
+            cur_image = self._shot_image_path(work, scene)
             use_continuation = bool(
                 mode == "i2v"
                 and cont_enabled
@@ -956,7 +1134,8 @@ class Studio:
             else:
                 fp = fingerprint(img.get("fp"), img.get("attempt"), mode, scene.get("motion_beats") or scene["motion_prompt"],
                                  motion.clips_needed(seconds), motion.settings_fingerprint(), continuity_fp)
-            if "motion" in self.force or index in redo or records.get(str(index)) != fp or not os.path.exists(clip):
+            is_redo = index in redo or sc_idx in redo
+            if "motion" in self.force or is_redo or records.get(str(index)) != fp or not os.path.exists(clip):
                 todo.append({
                     "scene": scene,
                     "clip": clip,
@@ -976,16 +1155,16 @@ class Studio:
         if todo:
             n_s2v = sum(1 for t in todo if t["mode"] == "s2v")
             n_clips = sum(motion.clips_needed(t["seconds"]) for t in todo if t["mode"] == "i2v")
-            log(f"Chuyển động {len(todo)} cảnh ({motion.model}: {len(todo) - n_s2v} cảnh / {n_clips} clip; "
-                f"nhép miệng S2V: {n_s2v} cảnh)...", "Motion")
+            log(f"Chuyển động {len(todo)} shot ({motion.model}: {len(todo) - n_s2v} shot / {n_clips} clip; "
+                f"nhép miệng S2V: {n_s2v} shot)...", "Motion")
         started = time.time()
         for n, task in enumerate(todo, start=1):
             scene, clip = task["scene"], task["clip"]
-            image = os.path.join(work, "images", f"scene_{scene['index']:04d}.png")
+            image = self._shot_image_path(work, scene)
             negative = scene.get("motion_negative", "")
             ok = False
             if task["mode"] == "s2v":
-                speech_wav = os.path.join(work, "motion", f"speech_{scene['index']:04d}.wav")
+                speech_wav = os.path.join(work, "motion", f"speech_{self._shot_stem(scene)}.wav")
                 if task.get("use_speaker_track"):
                     wav = extract_speaker_track(
                         audio_wav,
@@ -1004,15 +1183,10 @@ class Studio:
                     ok = motion.generate_continuation(
                         task["start_frame"], image, scene["motion_prompt"], negative, scene["seed"], clip
                     )
-                elif task.get("reanchor"):
-                    ok = motion.generate_chain(
-                        image, scene.get("motion_beats") or [scene["motion_prompt"]], negative,
-                        scene["seed"], task["seconds"], clip, reanchor=True,
-                    )
                 else:
                     ok = motion.generate_chain(
                         image, scene.get("motion_beats") or [scene["motion_prompt"]], negative,
-                        scene["seed"], task["seconds"], clip,
+                        scene["seed"], task["seconds"], clip, reanchor=bool(task.get("reanchor", True)),
                     )
             if ok:
                 records[str(scene["index"])] = task["fp"]
@@ -1021,7 +1195,7 @@ class Studio:
                 records.pop(str(scene["index"]), None)
             self.project.save_chapter_state(number, state)
             per = (time.time() - started) / n
-            log(f"  cảnh {n}/{len(todo)} ({task['mode']}, {task['seconds']:.0f}s) - còn ~{per * (len(todo) - n) / 60:.0f} phút", "Motion")
+            log(f"  shot {n}/{len(todo)} ({task['mode']}, {task['seconds']:.1f}s) - còn ~{per * (len(todo) - n) / 60:.0f} phút", "Motion")
         self.comfy.free_memory()
         return clips
 
@@ -1054,7 +1228,7 @@ class Studio:
                 {
                     "index": scene["index"],
                     "text": scene["text"],
-                    "image": os.path.join(work, "images", f"scene_{scene['index']:04d}.png"),
+                    "image": self._shot_image_path(work, scene),
                     "duration": durations.get(scene["index"], 0),
                     "clip": clips.get(scene["index"]),
                     "fallback": scene["meta"].get("fallback"),

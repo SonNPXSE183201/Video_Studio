@@ -32,7 +32,7 @@ DEFAULT_SERIES: Dict[str, Any] = {
     "era_en": "",
     "analysis_note": "",
     "voice": {
-        "mode": "",                # để trống = dùng settings.yaml (per_character) | single | per_character
+        "mode": "",                # để trống = dùng settings.yaml (single) | single | per_character
         "overrides": {},
         "ref_audio": "assets/voices/default.wav",
         "ref_text": "assets/voices/default.txt",
@@ -263,6 +263,12 @@ class Project:
         chapter_data = chapters.get(chapter) or chapters.get(str(chapter)) or {}
         scenes = chapter_data.get("scenes") or {}
         return scenes.get(scene_index) or scenes.get(str(scene_index)) or {}
+
+    def shot_override(self, chapter: int, shot_index: int) -> Dict[str, Any]:
+        chapters = (self.load_overrides().get("chapters") or {})
+        chapter_data = chapters.get(chapter) or chapters.get(str(chapter)) or {}
+        shots = chapter_data.get("shots") or {}
+        return shots.get(shot_index) or shots.get(str(shot_index)) or {}
 
     def load_glossary(self) -> Dict[str, str]:
         data = read_json(self.glossary_path, {}) or {}

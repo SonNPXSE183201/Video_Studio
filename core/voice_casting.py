@@ -254,20 +254,22 @@ class VoiceCaster:
         mode: str = "single",
         overrides: Optional[Dict[str, str]] = None,
         accent_pool: str = "north_first",
+        narrator_voice: Optional[str] = None,
     ):
         norm_mode = str(mode or "single").strip().lower()
         if norm_mode not in VALID_MODES:
             raise ValueError(f"voice mode không hợp lệ: {mode!r} (chỉ hỗ trợ {VALID_MODES}).")
         self.mode = norm_mode
         self.accent_pool = str(accent_pool or "north_first").strip().lower()
-        self.overrides: Dict[str, str] = {str(k): str(v) for k, v in (overrides or {}).items() if v}
+        self.overrides: Dict[str, str] = {} if norm_mode == "single" else {str(k): str(v) for k, v in (overrides or {}).items() if v}
 
         self.all_presets: List[VoicePreset] = parse_voice_presets(available_voices)
         self._by_norm_id: Dict[str, VoicePreset] = {_norm(p.id): p for p in self.all_presets}
 
         # Narrator luôn là Ngọc Huyền (khớp đúng chuỗi id từ danh sách preset nếu có).
-        narrator_match = self._by_norm_id.get(_norm(NARRATOR_VOICE))
-        self.narrator_voice: str = narrator_match.id if narrator_match is not None else NARRATOR_VOICE
+        target_narrator = str(narrator_voice or NARRATOR_VOICE).strip() or NARRATOR_VOICE
+        narrator_match = self._by_norm_id.get(_norm(target_narrator))
+        self.narrator_voice: str = narrator_match.id if narrator_match is not None else target_narrator
 
         # Pool dành riêng cho nhân vật: TUYỆT ĐỐI loại trừ Ngọc Huyền.
         self.character_presets: List[VoicePreset] = [

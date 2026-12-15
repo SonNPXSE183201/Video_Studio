@@ -85,7 +85,7 @@ class SettingsAndDriveLayoutTests(unittest.TestCase):
     def test_settings_defaults_match_contract(self):
         cfg = read_yaml(os.path.join(ROOT, "config", "settings.yaml"))
         self.assertEqual("vieneu", cfg["tts"]["backend"])
-        self.assertEqual("per_character", cfg["tts"]["voice_mode"])
+        self.assertEqual("single", cfg["tts"]["voice_mode"])
         self.assertEqual("Ngọc Huyền", cfg["tts"]["narrator_voice"])
         self.assertEqual("donghua_3d", cfg["series"]["default_art_style"])
         self.assertIn("anime_cn", list_art_styles())
@@ -148,7 +148,7 @@ class VoiceAndDriveStateIntegrationTests(unittest.TestCase):
         cfg["asr"]["enabled"] = False
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             project = self._make_sample_project(tmp)
-            studio = Studio(cfg, project, {"until": "motion"})
+            studio = Studio(cfg, project, {"until": "motion", "voice_mode": "per_character"})
             fake_tts = BatchFakeTTS()
             studio.tts = studio.audio.tts = fake_tts
             studio.ollama, studio.comfy = FakeOllama(), FakeComfy()
@@ -273,14 +273,16 @@ class PilotModeIntegrationTests(unittest.TestCase):
 
             self.assertTrue(studio.run(finish=True))
 
-            # Only 3 scenes rendered
+            # Pilot đếm 3 SCENES và render đầy đủ toàn bộ các shot của 3 cảnh đó
+            pilot_scenes = read_json(os.path.join(project.work_dir, "ch0001", "scenes_pilot_3.json"))["scenes"]
+            pilot_prompts = read_json(os.path.join(project.work_dir, "ch0001", "prompts_pilot_3.json"))
+            self.assertEqual(3, len(pilot_scenes))
+            self.assertGreaterEqual(len(pilot_prompts), 3)
             scene_draws = [p for p in studio._images.calls if "scene_" in p]
-            self.assertEqual(3, len(scene_draws))
-            self.assertEqual(3, studio._motion.calls + len(studio._motion.s2v_calls))
+            self.assertEqual(len(pilot_prompts), len(scene_draws))
+            self.assertEqual(len(pilot_prompts), studio._motion.calls + len(studio._motion.s2v_calls))
 
             # Audio only synthesized for chunks belonging to those 3 scenes
-            pilot_scenes = read_json(os.path.join(project.work_dir, "ch0001", "scenes_pilot_3.json"))["scenes"]
-            self.assertEqual(3, len(pilot_scenes))
             expected_chunk_count = sum(len(s["chunk_ids"]) for s in pilot_scenes)
             pilot_timeline = read_json(os.path.join(project.work_dir, "ch0001", "audio", "timeline_pilot_3.json"))
             self.assertEqual(expected_chunk_count, len(pilot_timeline["chunks"]))

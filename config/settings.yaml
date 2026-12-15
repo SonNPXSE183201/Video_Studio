@@ -59,6 +59,10 @@ director:
   chapter_summary_path: null    # mặc định: <project>/bible/chapter_summaries.json
   scene_target_chars: 170       # ~10-11 giây lời đọc mỗi cảnh: cắt cảnh nhiều hơn như phim
   scene_max_chars: 280
+  shot_min_seconds: 2.0         # độ dài tối thiểu mỗi shot khi biên tập chi tiết
+  shot_target_seconds: 4.0      # độ dài mục tiêu mỗi shot (2-6s bám timeline audio)
+  shot_max_seconds: 5.0         # shot > 5s ưu tiên tách thành nhiều shot với keyframe mới thay vì nối dài 1 keyframe
+  enable_reaction_shots: true   # cho phép chèn shot phản ứng người nghe khi thoại dài
   batch_size: 6                 # số cảnh mỗi lần gọi LLM
   max_visible_characters: 2
   allow_crowds: false
@@ -68,8 +72,8 @@ director:
 # --- Giọng đọc (VieNeu-TTS v3 Turbo mặc định; OmniVoice dự phòng) ---
 tts:
   backend: "vieneu"             # "vieneu" (mặc định, Apache-2.0, 48 kHz) | "omnivoice" (dự phòng)
-  voice_mode: "per_character"   # "per_character" (khóa giọng từng nhân vật chính/phụ quan trọng) | "single" (chỉ Ngọc Huyền)
-  narrator_voice: "Ngọc Huyền"  # luôn dùng cho narrator & nhân vật minor; không cấp cho nhân vật
+  voice_mode: "single"          # "single" (mặc định: toàn bộ dùng narrator Ngọc Huyền) | "per_character" (khóa giọng từng nhân vật)
+  narrator_voice: "Ngọc Huyền"  # luôn dùng cho narrator (và toàn bộ chương ở chế độ single); không cấp cho nhân vật khi per_character
   accent_pool: "north_first"    # "north_first" | "all_regions"
   vieneu:
     venv_path: "/opt/vieneu-venv"  # venv cô lập do pod/setup_vieneu.sh tạo
@@ -202,7 +206,7 @@ motion:
   continuity:
     enabled: false
     first_last_frame: false
-    reanchor_each_clip: false
+    reanchor_each_clip: true    # khi cần nối nhiều clip trong 1 shot, neo lại keyframe gốc tránh trôi/cứng
     first_last_node: "WanFirstLastFrameToVideo"
   timeout_seconds: 1500
   frames: 81
@@ -212,16 +216,19 @@ motion:
     low_noise_model: "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors"
     high_noise_lora: "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors"
     low_noise_lora: "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors"
+    high_noise_lora_strength: 1.0
+    low_noise_lora_strength: 1.0    # <1.0 với cfg 1 dễ làm mờ chi tiết
     text_encoder: "umt5_xxl_fp8_e4m3fn_scaled.safetensors"
     vae: "wan_2.1_vae.safetensors"
     width: 832                  # 832x480 rồi phóng lên 1080p khi dựng; 1280x720 đẹp hơn nhưng chậm ~2.2 lần
     height: 480
+    min_frames: 33              # ~2 giây @16fps (tự co giãn số khung theo độ dài shot 2-5s)
     frames: 81                  # ~5 giây @16fps
     fps: 16
-    steps: 4
-    split_step: 2
+    steps: 6                    # 6 bước (split 3): chuyển động mượt và giàu năng lượng hơn 4 bước mà vẫn nhanh
+    split_step: 3
     cfg: 1.0
-    shift: 5.0
+    shift: 8.0                  # shift 8.0 ưu tiên tạo chuyển động lớn ở pha high-noise thay vì bám cứng khung đầu
     sampler: "euler"
     scheduler: "simple"
   wan22_5b:

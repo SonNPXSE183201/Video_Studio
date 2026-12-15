@@ -31,6 +31,18 @@ class CharacterRegistry:
             slug = "character"
         return slug[:48]
 
+    MALE_POSITIVE_CUES = (
+        "masculine handsome young man, strong defined jawline, thicker straight eyebrows, "
+        "broader shoulders, flat chest, Adam's apple, no makeup, no lipstick, "
+        "male hairstyle with topknot/guan"
+    )
+    MALE_NEGATIVE_CUES = (
+        "feminine face, woman, girl, makeup, lipstick, earrings dangling, breasts"
+    )
+    MIXED_MALE_NEGATIVE_CUES = (
+        "feminine man, androgynous man, male makeup, male lipstick, male wearing dangling earrings"
+    )
+
     POPULATION_TOKENS = {
         "solo", "1man", "1woman", "1girl", "1boy", "2men", "2women",
         "single male focus", "single female focus", "single person",
@@ -316,7 +328,7 @@ class CharacterRegistry:
                 default_outfit = value
         return best_outfit or default_outfit
 
-    def get_character_prompt(self, char_id: str, chapter_num: int = 1) -> str:
+    def get_character_prompt(self, char_id: str, chapter_num: int = 1, include_outfit: bool = True) -> str:
         if char_id not in self.characters:
             return ""
         char = self.characters[char_id]
@@ -324,8 +336,29 @@ class CharacterRegistry:
         age = str(char.get("tuoi_en", "")).strip()
         if age and age.casefold() in appearance.casefold():
             age = ""
-        outfit = self.get_outfit(char_id, chapter_num)
-        return ", ".join(p for p in (age, appearance, outfit) if p)
+        gender_cues = self.MALE_POSITIVE_CUES if self.get_gender(char_id) == "male" else ""
+        outfit = self.get_outfit(char_id, chapter_num) if include_outfit else ""
+        parts = []
+        if gender_cues:
+            parts.append(gender_cues)
+        if age:
+            parts.append(age)
+        if appearance:
+            parts.append(appearance)
+        if outfit:
+            parts.append(outfit if outfit.casefold().startswith("wearing ") else f"wearing {outfit}")
+        return ", ".join(p for p in parts if p)
+
+    def get_gender_negative(self, char_ids: List[str]) -> str:
+        """Trả về negative chống nữ tính hóa cho nhân vật nam (không chặn nữ khi cảnh có cả nam và nữ)."""
+        genders = [self.get_gender(cid) for cid in char_ids if cid]
+        if not genders:
+            return ""
+        if all(g == "male" for g in genders):
+            return self.MALE_NEGATIVE_CUES
+        if any(g == "male" for g in genders):
+            return self.MIXED_MALE_NEGATIVE_CUES
+        return ""
 
     def set_reference_image(self, char_id: str, path: str) -> None:
         if char_id in self.characters:
@@ -338,8 +371,9 @@ class CharacterRegistry:
             data = self.characters.get(char_id, {})
             if self.get_reference_image(char_id):
                 continue
-            role = str(data.get("vai_tro", "")).casefold()
-            important = any(k in role for k in ("main", "chính", "supporting"))
+            role_norm = self.get_role(char_id)
+            role_raw = str(data.get("vai_tro", "")).casefold()
+            important = role_norm in ("main", "support") or any(k in role_raw for k in ("main", "chính", "support"))
             if important or int(data.get("mentions", 0)) >= min_mentions:
                 result.append(char_id)
         return result
@@ -381,10 +415,10 @@ class CharacterRegistry:
             return None
         if not os.path.isabs(path):
             root = os.path.dirname(os.path.dirname(os.path.abspath(self.filepath)))
-            candidate = os.path.join(root, path)
+            candidate = os.path.normpath(os.path.join(root, path))
             if os.path.exists(candidate):
                 return candidate
-        return path if os.path.exists(path) else None
+        return os.path.normpath(path) if os.path.exists(path) else None
 
     def set_outfit_reference(self, char_id: str, chapter: int, path: str) -> None:
         if char_id not in self.characters:
@@ -413,12 +447,17 @@ class CharacterRegistry:
             return None
         if not os.path.isabs(ref):
             project_root = os.path.dirname(os.path.dirname(os.path.abspath(self.filepath)))
-            candidate = os.path.join(project_root, ref)
+            candidate = os.path.normpath(os.path.join(project_root, ref))
             if os.path.exists(candidate):
                 return candidate
-        return ref if os.path.exists(ref) else None
+        return os.path.normpath(ref) if os.path.exists(ref) else None
 
-    def build_llm_context(self, max_characters: Optional[int] = None, only_ids: Optional[List[str]] = None) -> str:
+    def build_llm_context(
+        self,
+        max_characters: Optional[int] = None,
+        only_ids: Optional[List[str]] = None,
+        chapter: Optional[int] = None,
+    ) -> str:
         items = self.characters.items()
         if only_ids is not None:
             wanted = set(only_ids)
@@ -437,8 +476,10 @@ class CharacterRegistry:
         for char_id, data in ordered:
             aliases = ", ".join(data.get("ten_goi_khac", [])) or "none"
             appearance = data.get("ngoai_hinh_en", "") or "not established yet"
+            ch = chapter if chapter is not None else int(data.get("last_seen_chapter") or 1)
+            outfit = self.get_outfit(char_id, ch) or "not established yet"
             lines.append(
                 f"- id={char_id}; name={data.get('ten_chuan')}; aliases={aliases}; "
-                f"gender={data.get('gioi_tinh', 'unknown')}; identity={appearance}"
+                f"gender={data.get('gioi_tinh', 'unknown')}; identity={appearance}; outfit={outfit}"
             )
         return "\n".join(lines)

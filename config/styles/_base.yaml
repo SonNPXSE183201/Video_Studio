@@ -13,17 +13,17 @@ negative: >-
   lowres, blurry, jpeg artifacts, worst quality
 
 anatomy_negative: >-
-  duplicate person, clones, identical faces, extra heads, extra faces, floating head,
+  duplicate person, twins, clone, same face twice, clones, identical faces, extra heads, extra faces, floating head,
   severed head, extra limbs, extra fingers, mutated hands, bad anatomy, deformed body, merged bodies
 
 motion_negative: >-
   static image, frozen frame, flicker, morphing face, identity change, clothing change,
-  sudden scene cut, new person appearing, duplicate person, warped limbs, text, watermark
+  sudden scene cut, new person appearing, duplicate person, twins, clone, same face twice, warped limbs, text, watermark
 
 population_negative:
   none: "person, people, human, human face, portrait, body, silhouette"
-  single: "two people, multiple people, group, crowd, background people, twins"
-  pair: "single person, three people, group, crowd, background people"
+  single: "two people, multiple people, group, crowd, background people, twins, clone, duplicate person"
+  pair: "single person, three people, group, crowd, background people, duplicate person, twins, clone, same face twice"
   group: "empty scene, repeated face, identical outfits"
   crowd: "empty scene, repeated face, identical outfits"
 

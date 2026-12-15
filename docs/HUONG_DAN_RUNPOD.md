@@ -1,6 +1,6 @@
 # Hướng dẫn chạy AI Video Studio trên RunPod
 
-> Cập nhật: phong cách **donghua 3D tiên hiệp (`donghua_3d`)**, giọng đọc **VieNeu-TTS v3 Turbo** (narrator **Ngọc Huyền** + khóa giọng từng nhân vật `per_character`), **pod chỉ dùng Container Disk** (không cần network volume, đồng bộ trạng thái bền vững `_state/` qua Google Drive), **chế độ pilot (`--max-scenes N`)**, và các lệnh mới (`voices`, `sync`).
+> Cập nhật: phong cách **donghua 3D tiên hiệp (`donghua_3d`)**, **biên tập chi tiết cấp shot (2–6s/shot bám timeline audio)**, giọng đọc **VieNeu-TTS v3 Turbo** mặc định **1 giọng duy nhất Ngọc Huyền (`voice_mode: single`)** (vẫn giữ tùy chọn `per_character`), **pod chỉ dùng Container Disk** (đồng bộ `_state/` qua Google Drive), **chế độ pilot (`--max-scenes N`)**, và các lệnh (`voices`, `sync`).
 
 ## 0. Tóm tắt nhanh
 
@@ -177,19 +177,17 @@ tail -f /root/run.log
 ```
 
 ### Giọng đọc VieNeu-TTS v3 Turbo & tùy chọn CLI
-- Mặc định `tts.backend: vieneu`, `tts.voice_mode: per_character`, narrator **`Ngọc Huyền`** (48 kHz).
-- Trước khi tạo giọng, `SceneDirector.attribute_audio_chunks` gắn `kind` (`narration`/`dialogue`/`inner_thought`/`system`) và `speaker_id` cho từng chunk.
-- Ở chế độ **`per_character`**, `VoiceCaster` tự chọn preset **thật** từ VieNeu phù hợp `(giới tính, độ tuổi, vai trò)` cho nhân vật `main`/`support` và khóa cố định vào `bible/characters.json` (nhân vật `minor` và dẫn truyện luôn dùng **Ngọc Huyền**; không bao giờ cấp **Ngọc Huyền** cho nhân vật).
+- Mặc định `tts.backend: vieneu`, **`tts.voice_mode: single`**, dùng duy nhất giọng **`Ngọc Huyền`** (48 kHz) cho toàn bộ bộ truyện (cả dẫn truyện lẫn thoại, kể cả với dự án cũ đã có `voice_id` trong `characters.json`).
+- Trước khi tạo giọng, `SceneDirector.attribute_audio_chunks` vẫn gắn `kind` (`narration`/`dialogue`/`inner_thought`/`system`) và `speaker_id` cho từng chunk để phục vụ **biên tập shot thoại** và **nhép miệng S2V**.
+- Nếu muốn bật đa giọng theo nhân vật, thêm `--voice-mode per_character` (hoặc đặt `voice.mode: per_character` trong `series.yaml`): `VoiceCaster` tự khóa preset thật theo `(giới tính, độ tuổi, vai trò)` cho nhân vật `main`/`support`.
 - Xem danh sách preset thật đang có trên pod: `bash run.sh voices`.
-- Đổi giọng cho một nhân vật cụ thể: thêm `voice.overrides` trong `series.yaml` (ví dụ `keduyen: "Hải Đăng"`).
-- Chạy chỉ 1 giọng narrator Ngọc Huyền: thêm `--voice-mode single`.
 - Dùng lại OmniVoice dự phòng: thêm `--tts-backend omnivoice` (giọng clone đặt qua `bash run.sh voice <du_an> giong.wav`).
 
-### Hình ảnh 3D Donghua & chuyển động
-- Bộ truyện mới mặc định `art_style: donghua_3d` (PBR, da sứ, hán phục thêu, trâm ngọc pha lê). Muốn dùng phong cách khác (ví dụ `anime_cn`), sửa `art_style` trong `series.yaml`.
-- Mỗi cảnh gửi tối đa **3 ảnh tham chiếu theo thứ tự**: (1) khuôn mặt nhân vật chính, (2) trang phục chương hiện tại, (3) bối cảnh địa điểm; đạo cụ quan trọng quản lý qua `bible/props.json`.
-- **Nhép miệng S2V:** cảnh nhân vật nói thoại một mình trong khung hình dùng Wan 2.2 S2V với track audio **tách riêng đúng `speaker_id` đó (16 kHz)** — tắt tiếng dẫn truyện và nhân vật khác.
-- **Tùy chọn continuity cho motion:** bật `--reanchor` (neo lại ảnh gốc cho mọi subclip I2V) hoặc `--continuation` (nối tiếp FLF2V cho các cảnh đánh dấu `continuation: true` trong `overrides.yaml`).
+### Biên tập chi tiết cấp shot, hình ảnh 3D Donghua & chuyển động
+- **Biên tập chi tiết cấp shot:** mỗi cảnh được tách thành các shot **2–6 giây** khớp đúng thời lượng chunk audio. Mỗi lời thoại có shot riêng quay **người nói** (trung/cận cảnh, 1 người, nhép miệng S2V với track riêng của người nói, tùy chọn chèn shot phản ứng người nghe); lời dẫn có shot hành động/đạo cụ/toàn cảnh đúng từng câu. Shot > 5 giây tự tách thành nhiều shot với keyframe mới thay vì nối dài 1 keyframe.
+- **Chế độ pilot (`--max-scenes N`):** vẫn đếm theo số **cảnh**, và render đầy đủ toàn bộ các shot của N cảnh đó.
+- **Ảnh tham chiếu làm mới sau casting:** mỗi shot gửi tối đa **3 ảnh tham chiếu** khớp đúng thứ tự slot — cảnh đôi: (1) mặt nhân vật trái, (2) mặt nhân vật phải, (3) bối cảnh hoặc trang phục; cảnh đơn/thoại: (1) mặt nhân vật, (2) trang phục chương, (3) bối cảnh. Casting có VLM kiểm tra giới tính để nhân vật nam luôn nam tính rõ ràng; QA tự vẽ lại nếu phát hiện trùng mặt/clone hoặc thiếu/thừa nhân vật.
+- **Chuyển động Wan 2.2 (tinh chỉnh 6 bước, shift 8.0, low-noise LoRA 0.85):** co giãn số khung theo độ dài từng shot (2–5s) và mặc định neo lại keyframe gốc (`reanchor_each_clip: true`) khi cần nối clip; tùy chọn FLF2V bằng `--continuation`.
 - **`--stop-pod`:** đẩy `_state/` lần cuối trong khối `finally` rồi tắt pod qua RunPod API / `runpodctl`.
 
 ## 6b. Xem tool đang làm gì (trong lúc chạy)

@@ -69,32 +69,44 @@ class FakeOllama:
             return {"summary_en": "Ke Duyen visits Tang Dau Thi market town.", "arc_state": {"current_location_id": "tangdauthi"}}
         if images:
             self.qa_calls += 1
+            if "Is this person a man or a woman?" in prompt:
+                return {"detected_gender": "male", "reason": "clear masculine jawline and topknot"}
             is_scene = "portrait of" not in prompt and "people: single" in prompt
             if is_scene and not getattr(self, "failed_once", False):  # một ảnh cảnh bị chê -> phải vẽ lại
                 self.failed_once = True
                 return {"people_count": 3, "matches_scene": 2, "anachronism": True, "anachronism_items": ["car"]}
             people = 0 if "Intended number of people: none" in prompt else 1
-            return {"people_count": people, "matches_scene": 8, "anachronism": False, "deformed": False, "has_text": False}
-        if "SCENES:" in prompt:
-            payload = json.loads(prompt.split("SCENES:\n", 1)[1].split("\n\nReturn", 1)[0])
-            scenes = []
+            return {
+                "people_count": people, "matches_scene": 8, "anachronism": False, "deformed": False,
+                "has_text": False, "duplicate_person": False, "missing_character": False, "extra_character": False,
+            }
+        if "SHOTS:" in prompt or "SCENES:" in prompt:
+            marker = "SHOTS:\n" if "SHOTS:" in prompt else "SCENES:\n"
+            payload = json.loads(prompt.split(marker, 1)[1].split("\n\nReturn", 1)[0])
+            shots = []
             for item in payload:
-                has_hero = "Kế Duyên" in item["text"]
-                scenes.append({
-                    "scene_index": item["scene_index"],
-                    "visual_type": "character" if has_hero else "environment",
+                has_hero = "Kế Duyên" in item["text"] or item.get("expected_speaker_id") == "keduyen"
+                is_dlg = item.get("shot_role") == "dialogue" or ("“" in item["text"] or '"' in item["text"])
+                shots.append({
+                    "shot_index": item.get("shot_index", item.get("scene_index")),
+                    "scene_index": item.get("scene_index", item.get("shot_index")),
+                    "visual_type": "dialogue" if (has_hero and is_dlg) else ("character" if has_hero else "environment"),
                     "population_mode": "single" if has_hero else "none",
                     "visible_character_ids": ["keduyen"] if has_hero else [],
                     "focus_character_id": "keduyen" if has_hero else "",
-                    "subject_en": "a young cultivator" if has_hero else "a quiet courtyard",
+                    "subject_en": "a young cultivator leaning forward" if has_hero else "a quiet lakeside courtyard",
+                    "action_start_en": "grips bamboo fishing rod" if has_hero else "mist drifts across tiled roofs",
+                    "action_end_en": "raises rod smoothly toward the water" if has_hero else "lanterns sway in the evening breeze",
+                    "action_en": "lifts the tea cup and turns briskly" if has_hero else "evening mist rolls across the pond",
                     "location_id": "tangdauthi",
-                    "shot_type": "medium_shot",
-                    "motion_priority": 3 if item["scene_index"] % 4 == 0 else 1,
-                    "speaker_id": "keduyen" if has_hero and ("“" in item["text"] or '"' in item["text"]) else "",
-                    "action_beats_en": ["he picks up a cup", "he drinks slowly"] if has_hero else [],
+                    "shot_type": "medium_shot" if has_hero else "wide_shot",
+                    "motion_priority": 3 if int(item.get("shot_index", item.get("scene_index", 1))) % 4 == 0 else 1,
+                    "speaker_id": "keduyen" if has_hero and is_dlg else "",
+                    "action_beats_en": ["he lifts the cup briskly", "he sets it down with a decisive nod"] if has_hero else [],
                     "props_en": "a tea cup",
+                    "props_state_en": "warm tea steaming in cup",
                 })
-            return {"scenes": scenes}
+            return {"shots": shots}
         return None
 
 
@@ -151,7 +163,7 @@ class FakeMotion:
     def _clip(self, image_path, seconds, output_path):
         subprocess.run(["ffmpeg", "-y", "-loop", "1", "-i", image_path, "-t", f"{seconds:.2f}",
                         "-vf", "scale=416:232,zoompan=z='1+0.002*on':d=48:s=416x232:fps=16",
-                        "-pix_fmt", "yuv420p", output_path], capture_output=True, check=True)
+                        "-pix_fmt", "yuv420p", output_path], stdin=subprocess.DEVNULL, capture_output=True, check=True)
 
     def generate_chain(self, image_path, prompts, negative, seed, seconds, output_path, reanchor=False):
         self.calls += 1
@@ -224,7 +236,7 @@ class FakeTTS:
 
 def probe(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", path],
-                         capture_output=True, text=True).stdout
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
     return {s["codec_type"]: float(s["duration"]) for s in json.loads(out)["streams"]}
 
 
@@ -278,17 +290,19 @@ class EndToEndTests(unittest.TestCase):
             # Khoảng lặng TTS tự chèn (0.4s mỗi đầu) đã bị cắt trước khi ghép.
             first = timeline["chunks"][0]
             self.assertLess(first["end_ms"] - first["start_ms"], 3000)
-            # Ảnh: 1 ảnh bị QA chê -> vẽ lại; casting tạo ảnh mẫu cho nhân vật chính.
+            # Ảnh: biên tập chi tiết tách cảnh thành nhiều shot (<=5s); 1 shot bị QA chê -> vẽ lại; casting tạo ảnh mẫu.
             scenes = read_json(os.path.join(project.work_dir, "ch0001", "scenes.json"))["scenes"]
+            prompts = read_json(os.path.join(project.work_dir, "ch0001", "prompts.json"))
+            self.assertGreaterEqual(len(prompts), len(scenes))
             draws = studio._images.calls
             scene_draws = [c for c in draws if "scene_" in c]
-            self.assertEqual(len(scenes) + 1, len(scene_draws))
+            self.assertEqual(len(prompts) + 1, len(scene_draws))
             self.assertTrue(any("candidate_" in c for c in draws))
             self.assertTrue(studio.chars.get_reference_image("keduyen"))
             self.assertGreater(studio._motion.calls, 0)
-            # Phim: mọi cảnh đều có chuyển động; cảnh thoại của nhân vật một mình -> nhép miệng S2V
+            # Phim: mọi shot đều có chuyển động; shot thoại của nhân vật một mình -> nhép miệng S2V
             # với audio chỉ giữ phần thoại (dẫn truyện bị tắt tiếng).
-            self.assertEqual(len(scenes), studio._motion.calls + len(studio._motion.s2v_calls))
+            self.assertEqual(len(prompts), studio._motion.calls + len(studio._motion.s2v_calls))
             self.assertTrue(studio._motion.s2v_calls)
             self.assertTrue(all("speaking" in c["prompt"] for c in studio._motion.s2v_calls))
             self.assertTrue(all(0 < c["voiced"] <= 1 for c in studio._motion.s2v_calls))

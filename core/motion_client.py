@@ -49,22 +49,41 @@ class MotionGenerator:
     def s2v_fingerprint(self) -> Dict[str, Any]:
         return {"s2v": self.cfg.get("s2v", {}), "fps": self.cfg.get("s2v", {}).get("fps", 16)}
 
-    def _dims(self, model: Optional[str] = None) -> Dict[str, int]:
+    def _dims(self, model: Optional[str] = None, frames: Optional[int] = None) -> Dict[str, int]:
         section = self._section(model)
         width = max(320, int(section.get("width", 832)) // 32 * 32)
         height = max(320, int(section.get("height", 480)) // 32 * 32)
-        frames = max(17, int(section.get("frames", self.cfg.get("frames", 81))))
-        return {"width": width, "height": height, "length": ((frames - 1) // 4) * 4 + 1}
+        raw_frames = int(frames) if frames is not None else int(section.get("frames", self.cfg.get("frames", 81)))
+        raw_frames = max(17, raw_frames)
+        return {"width": width, "height": height, "length": ((raw_frames - 1) // 4) * 4 + 1}
+
+    def frames_for_seconds(self, seconds: float, model: Optional[str] = None) -> int:
+        """Tính số frame Wan (dạng 4k+1 gần nhất, không vượt max_frames) khớp với độ dài shot (2-5s)."""
+        section = self._section(model)
+        fps = self.fps(model)
+        max_frames = ((max(17, int(section.get("frames", self.cfg.get("frames", 81)))) - 1) // 4) * 4 + 1
+        min_frames = ((max(17, min(max_frames, int(section.get("min_frames", 33)))) - 1) // 4) * 4 + 1
+        desired = int(round(max(0.6, float(seconds)) * fps))
+        snapped = ((max(1, desired - 1) + 2) // 4) * 4 + 1
+        return max(min_frames, min(max_frames, snapped))
 
     def clip_seconds(self) -> float:
         return self._dims()["length"] / self.fps()
 
     # -------------------------------------------------------------- graphs
-    def build(self, image_name: str, prompt: str, negative: str, seed: int, model: Optional[str] = None) -> Dict[str, Any]:
+    def build(
+        self,
+        image_name: str,
+        prompt: str,
+        negative: str,
+        seed: int,
+        model: Optional[str] = None,
+        frames: Optional[int] = None,
+    ) -> Dict[str, Any]:
         model = model or self.model
         if model == "wan22_14b":
-            return self._wan14b(image_name, prompt, negative, seed)
-        return self._wan5b(image_name, prompt, negative, seed)
+            return self._wan14b(image_name, prompt, negative, seed, frames=frames)
+        return self._wan5b(image_name, prompt, negative, seed, frames=frames)
 
     def _common(self, image_name: str, prompt: str, negative: str, section: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -82,9 +101,9 @@ class MotionGenerator:
             "32": {"class_type": "SaveVideo", "inputs": {"video": ["31", 0], "filename_prefix": "video/AIStudio", "format": "mp4", "codec": "h264"}},
         }
 
-    def _wan5b(self, image_name: str, prompt: str, negative: str, seed: int) -> Dict[str, Any]:
+    def _wan5b(self, image_name: str, prompt: str, negative: str, seed: int, frames: Optional[int] = None) -> Dict[str, Any]:
         s = self._section("wan22_5b")
-        d = self._dims("wan22_5b")
+        d = self._dims("wan22_5b", frames=frames)
         graph = self._common(image_name, prompt, negative, {"vae": s.get("vae", "wan2.2_vae.safetensors"), **s})
         graph.update(
             {
@@ -104,20 +123,23 @@ class MotionGenerator:
         graph.update(self._tail(["9", 0], self.fps("wan22_5b")))
         return graph
 
-    def _wan14b(self, image_name: str, prompt: str, negative: str, seed: int) -> Dict[str, Any]:
+    def _wan14b(self, image_name: str, prompt: str, negative: str, seed: int, frames: Optional[int] = None) -> Dict[str, Any]:
         s = self._section("wan22_14b")
-        d = self._dims("wan22_14b")
-        steps = int(s.get("steps", 4))
+        d = self._dims("wan22_14b", frames=frames)
+        steps = int(s.get("steps", 6))
         split = int(s.get("split_step", steps // 2))
+        high_strength = float(s.get("high_noise_lora_strength", 1.0))
+        low_strength = float(s.get("low_noise_lora_strength", 1.0))
+        shift = float(s.get("shift", 8.0))
         graph = self._common(image_name, prompt, negative, {"vae": s.get("vae", "wan_2.1_vae.safetensors"), **s})
         graph.update(
             {
                 "10": {"class_type": "UNETLoader", "inputs": {"unet_name": s.get("high_noise_model"), "weight_dtype": "default"}},
                 "11": {"class_type": "UNETLoader", "inputs": {"unet_name": s.get("low_noise_model"), "weight_dtype": "default"}},
-                "12": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["10", 0], "lora_name": s.get("high_noise_lora"), "strength_model": 1.0}},
-                "13": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["11", 0], "lora_name": s.get("low_noise_lora"), "strength_model": 1.0}},
-                "14": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["12", 0], "shift": float(s.get("shift", 5.0))}},
-                "15": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["13", 0], "shift": float(s.get("shift", 5.0))}},
+                "12": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["10", 0], "lora_name": s.get("high_noise_lora"), "strength_model": high_strength}},
+                "13": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["11", 0], "lora_name": s.get("low_noise_lora"), "strength_model": low_strength}},
+                "14": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["12", 0], "shift": shift}},
+                "15": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["13", 0], "shift": shift}},
                 "16": {
                     "class_type": "WanImageToVideo",
                     "inputs": {"positive": ["5", 0], "negative": ["6", 0], "vae": ["3", 0], "start_image": ["4", 0], "batch_size": 1, **d},
@@ -243,7 +265,7 @@ class MotionGenerator:
 
     # ------------------------------------------------------------ generate
     def _ff(self, args: List[str]) -> None:
-        res = subprocess.run([self.ffmpeg, "-y", "-v", "error"] + args, capture_output=True, text=True)
+        res = subprocess.run([self.ffmpeg, "-y", "-v", "error"] + args, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         if res.returncode != 0:
             raise ComfyError(f"ffmpeg lỗi: {res.stderr[-300:]}")
 
@@ -265,15 +287,24 @@ class MotionGenerator:
         graph = ";".join(chains) + ";" + "".join(f"[v{i}]" for i in range(len(parts))) + f"concat=n={len(parts)}:v=1:a=0[v]"
         self._ff(args + ["-filter_complex", graph, "-map", "[v]", "-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", "yuv420p", out])
 
-    def generate(self, image_path: str, prompt: str, negative: str, seed: int, output_path: str) -> bool:
-        """Một clip từ một ảnh (tương thích cách gọi cũ)."""
+    def generate(
+        self,
+        image_path: str,
+        prompt: str,
+        negative: str,
+        seed: int,
+        output_path: str,
+        frames: Optional[int] = None,
+    ) -> bool:
+        """Một clip từ một ảnh (tương thích cách gọi cũ, hỗ trợ chỉnh số khung theo độ dài shot)."""
         if not self.ready:
             return False
         try:
             name = self.comfy.upload_image(image_path)
-            graph = self.build(name, prompt, negative, seed)
+            graph = self.build(name, prompt, negative, seed, frames=frames)
             self.comfy.run(graph, output_path, timeout=int(self.cfg.get("timeout_seconds", 1500)))
-            self.write_manifest(output_path, [image_path], seed, self.clip_seconds())
+            used_len = self._dims(frames=frames)["length"]
+            self.write_manifest(output_path, [image_path], seed, used_len / self.fps())
             return True
         except (ComfyError, Exception) as exc:
             log(f"Không tạo được clip: {exc}", "Motion")
@@ -285,19 +316,20 @@ class MotionGenerator:
         return max(1, min(cap, math.ceil(seconds / (self.clip_seconds() * slow) - 1e-6)))
 
     def generate_chain(self, image_path: str, prompts: List[str], negative: str, seed: int, seconds: float, output_path: str,
-                       reanchor: bool = False) -> bool:
-        """Nhiều clip nối tiếp (clip sau bắt đầu từ khung cuối clip trước) đủ phủ 'seconds'."""
+                       reanchor: bool = True) -> bool:
+        """Tạo clip I2V cho shot (tự co giãn số khung theo seconds; khi phải nối nhiều clip thì mặc định neo lại keyframe gốc)."""
         if not self.ready:
             return False
-        prompts = [p for p in prompts if p] or ["subtle natural movement"]
+        prompts = [p for p in prompts if p] or ["decisive purposeful body movement with dynamic follow-through"]
         count = self.clips_needed(seconds) if self.cfg.get("chain", True) else 1
+        part_frames = self.frames_for_seconds(seconds / float(count)) if count == 1 else None
         work = output_path + ".parts"
         os.makedirs(work, exist_ok=True)
         parts: List[str] = []
         start = image_path
         for k in range(count):
             part = os.path.join(work, f"part_{k}.mp4")
-            if not self.generate(start, prompts[min(k, len(prompts) - 1)], negative, seed + k * 7919, part):
+            if not self.generate(start, prompts[min(k, len(prompts) - 1)], negative, seed + k * 7919, part, frames=part_frames):
                 break
             parts.append(part)
             if k + 1 < count and not reanchor:
@@ -316,7 +348,7 @@ class MotionGenerator:
         shutil.rmtree(work, ignore_errors=True)
         self.write_manifest(output_path, [image_path], seed, seconds, mode="i2v_chain",
                             extra={"clip_count": len(parts), "clip_seeds": [seed + i * 7919 for i in range(len(parts))],
-                                   "reanchored_each_clip": bool(reanchor)})
+                                   "reanchored_each_clip": bool(reanchor), "part_frames": part_frames})
         return True
 
     def write_manifest(self, output_path: str, refs: List[str], seed: int, duration: float,

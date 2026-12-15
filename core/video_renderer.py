@@ -49,6 +49,7 @@ class VideoRenderer:
                 res = subprocess.run(
                     [self.ffmpeg, "-hide_banner", "-f", "lavfi", "-i", "color=black:s=256x256:d=0.5",
                      "-c:v", "h264_nvenc", "-f", "null", "-"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                 )
                 self._nvenc = res.returncode == 0
@@ -65,7 +66,7 @@ class VideoRenderer:
         return ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p"] + gop
 
     def _run(self, cmd: List[str], cwd: Optional[str] = None) -> None:
-        res = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, encoding="utf-8", errors="replace")
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, cwd=cwd, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             raise RenderError(f"FFmpeg lỗi ({res.returncode}): {res.stderr[-1500:]}")
 
@@ -74,6 +75,7 @@ class VideoRenderer:
             return 0.0
         res = subprocess.run(
             [self.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True,
         )
         try:
@@ -132,7 +134,7 @@ class VideoRenderer:
             raise RenderError(f"Clip hỏng: {clip}")
         if seconds <= clip_len * self.motion_max_slowdown:
             factor = max(1.0, seconds / clip_len)
-            vf = f"{self._cover()},setpts={factor:.5f}*PTS,fps={self.fps},format=yuv420p"
+            vf = f"{self._cover()},setpts={factor:.5f}*PTS,fps={self.fps},tpad=stop_mode=clone:stop_duration=0.25,format=yuv420p"
             cmd = [self.ffmpeg, "-y", "-i", clip, "-vf", vf, "-frames:v", str(frames), "-an", "-r", str(self.fps)] + self._venc(False) + [out]
             self._run(cmd)
             return frames / float(self.fps)
@@ -143,7 +145,7 @@ class VideoRenderer:
         frames_a = max(1, int(round(part_a * self.fps)))
         frames_b = max(2, frames - frames_a)
         graph = (
-            f"[0:v]{self._cover()},setpts={self.motion_max_slowdown:.5f}*PTS,fps={self.fps},format=yuv420p,"
+            f"[0:v]{self._cover()},setpts={self.motion_max_slowdown:.5f}*PTS,fps={self.fps},tpad=stop_mode=clone:stop_duration=0.25,format=yuv420p,"
             f"trim=end_frame={frames_a},setpts=PTS-STARTPTS[a];"
             f"[1:v]{self._kb_filter('in', frames_b, zoom=1.0 + (self.kb_zoom - 1.0) * 0.6)}[b];"
             f"[a][b]concat=n=2:v=1:a=0[v]"
@@ -186,16 +188,17 @@ class VideoRenderer:
             cmd += ["-i", seg]
         lines, label, acc = [], "0:v", durations[0]
         for index in range(1, len(segments)):
-            offset = acc - T
+            offset = max(0.0, acc - T)
             new_label = f"x{index}"
-            lines.append(f"[{label}][{index}:v]xfade=transition=fade:duration={T:.3f}:offset={offset:.3f}[{new_label}]")
+            lines.append(f"[{label}][{index}:v]xfade=transition=fade:duration={T:.6f}:offset={offset:.6f}[{new_label}]")
             label = new_label
             acc = acc + durations[index] - T
         # Truyền filter trực tiếp: -filter_complex_script đã bị gỡ ở FFmpeg 7+,
         # còn cú pháp mới "-/filter_complex" không có ở FFmpeg 4-6 của Ubuntu.
         cmd += ["-filter_complex", ";".join(lines), "-map", f"[{label}]", "-an", "-r", str(self.fps)] + self._venc(False) + [out]
         self._run(cmd)
-        return acc
+        probed = self.probe_duration(out)
+        return probed if probed > 0 else acc
 
     def finalize(
         self,
@@ -271,19 +274,28 @@ class VideoRenderer:
             T = min(T, min(s["duration"] for s in scenes) / 2.0)
         self.transition = T
         segments, durations = [], []
+        cum_target = 0.0
+        cum_actual = 0.0
         for index, scene in enumerate(scenes):
-            length = scene["duration"] + (T if index < len(scenes) - 1 else 0.0)
+            overlap = T if index < len(scenes) - 1 else 0.0
+            cum_target += scene["duration"]
+            need = max(0.2, cum_target - cum_actual)
+            length = need + overlap
             seg = os.path.join(work_dir, f"seg_{index + 1:04d}.mp4")
             clip = scene.get("clip")
             if clip and os.path.exists(clip):
                 try:
-                    durations.append(self.render_clip_segment(clip, scene["image"], length, seg))
+                    actual = self.render_clip_segment(clip, scene["image"], length, seg)
+                    durations.append(actual)
                     segments.append(seg)
+                    cum_actual += actual - overlap
                     continue
                 except RenderError as exc:
                     log(f"Cảnh {index + 1}: clip lỗi, dùng Ken Burns ({str(exc)[:120]})", "Render")
-            durations.append(self.render_image_segment(scene["image"], length, scene.get("kb_mode", "in"), seg))
+            actual = self.render_image_segment(scene["image"], length, scene.get("kb_mode", "in"), seg)
+            durations.append(actual)
             segments.append(seg)
+            cum_actual += actual - overlap
             if (index + 1) % 20 == 0:
                 log(f"  segment {index + 1}/{len(scenes)}", "Render")
         silent = os.path.join(work_dir, "video_silent.mp4")

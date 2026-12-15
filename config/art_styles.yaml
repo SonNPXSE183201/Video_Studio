@@ -21,16 +21,14 @@ donghua_3d:
   name: "Donghua tiên hiệp 3D điện ảnh"
   positive: >-
     masterpiece Chinese 3D donghua CGI in the style of Perfect World and Soul Land, Unreal Engine 5
-    render, ultra-detailed, idealized youthful beautiful faces, flawless porcelain skin with soft
-    subsurface scattering, large luminous expressive eyes, long glossy flowing hair strands,
-    ornate crystal and jade hair ornaments and tassel earrings, embroidered silk hanfu with layered
-    brocade and translucent gauze, cinematic volumetric light, soft bokeh background, high-end
-    xianxia film still, elegant graceful pose
+    render, ultra-detailed, physically based skin shading with subtle subsurface scattering,
+    expressive detailed eyes, finely rendered hair strands, richly embroidered silk hanfu with
+    layered brocade, cinematic volumetric light, soft bokeh background, high-end xianxia film still
   negative: >-
     2D anime, manga, cel shading, flat colors, flat illustration, sketch, photo of a real person,
     live-action photography, western cartoon, Pixar, Disney, chibi, plastic toy look, clay,
     elderly, middle-aged, wrinkles, grey hair, beard, ugly, deformed face, low detail, text, watermark, logo
-  motion_style: "cinematic Chinese 3D CGI fantasy animation, graceful grounded motion"
+  motion_style: "cinematic Chinese 3D CGI fantasy animation, expressive dynamic grounded motion"
   sdxl_checkpoint: ""
   sdxl_lora: ""
   sdxl_lora_strength: 0.0
