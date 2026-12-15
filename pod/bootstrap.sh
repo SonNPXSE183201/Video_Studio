@@ -60,6 +60,15 @@ if [[ -n "${RCLONE_CONF_B64:-}" ]]; then
 fi
 
 cd "${CODE_DIR}"
+# Pod chỉ có container disk: kéo môi trường + model đã cache trên Google Drive (nếu có)
+# để setup.sh bỏ qua pip/git/tải model. Lần đầu tạo cache: bash pod/drive_cache.sh push
+if ! has_mounted_volume && [[ "${DRIVE_CACHE:-1}" == "1" ]]; then
+  for c in /workspace/rclone.conf /root/.config/rclone/rclone.conf; do
+    [[ -f "${c}" && ! -f "${CODE_DIR}/rclone.conf" ]] && cp "${c}" "${CODE_DIR}/rclone.conf"
+  done
+  echo "[INFO] Kéo cache cài đặt/model từ Google Drive..."
+  bash pod/drive_cache.sh pull 2>&1 | tee -a "${LOG}" || true
+fi
 echo "[INFO] Cài đặt, log đầy đủ: ${LOG}"
 AUTO_RUN="${AUTO_RUN:-0}" bash setup.sh 2>&1 | tee "${LOG}"
 
