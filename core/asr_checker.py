@@ -230,26 +230,28 @@ class ASRChecker:
             device = 0 if torch.cuda.is_available() else -1
             fp16 = device == 0 and "GTX 16" not in torch.cuda.get_device_name(0)
             dtype = torch.float16 if fp16 else torch.float32
-            log(f"Nạp ASR '{self.model_id}' để kiểm tra giọng đọc...", "ASR")
-            try:
-                self.pipe = pipeline(
-                    "automatic-speech-recognition",
-                    model=self.model_id,
-                    device=device,
-                    dtype=dtype,
-                )
-            except TypeError:
-                self.pipe = pipeline(
-                    "automatic-speech-recognition",
-                    model=self.model_id,
-                    device=device,
-                    torch_dtype=dtype,
-                )
-            return True
         except Exception as exc:
             self._failed = True
             log(f"Không nạp được ASR ({exc}). Bỏ qua bước kiểm tra giọng.", "Cảnh báo")
             return False
+        # PhoWhisper có thể bị khóa (gated) trên HuggingFace -> thử lần lượt các model dự phòng.
+        candidates = [self.model_id] + [m for m in (self.cfg.get("fallback_model_ids") or ["openai/whisper-large-v3-turbo"]) if m != self.model_id]
+        last_exc: Optional[Exception] = None
+        for model_id in candidates:
+            log(f"Nạp ASR '{model_id}' để kiểm tra giọng đọc...", "ASR")
+            try:
+                try:
+                    self.pipe = pipeline("automatic-speech-recognition", model=model_id, device=device, dtype=dtype)
+                except TypeError:
+                    self.pipe = pipeline("automatic-speech-recognition", model=model_id, device=device, torch_dtype=dtype)
+                self.model_id = model_id
+                return True
+            except Exception as exc:  # noqa: BLE001 - thử model kế tiếp
+                last_exc = exc
+                log(f"ASR '{model_id}' không dùng được: {str(exc).splitlines()[0][:160]}", "Cảnh báo")
+        self._failed = True
+        log(f"Không nạp được ASR nào ({last_exc}). Bỏ qua bước kiểm tra giọng.", "Cảnh báo")
+        return False
 
     @staticmethod
     def _free_vram() -> None:

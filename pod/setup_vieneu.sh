@@ -142,8 +142,11 @@ if sys.argv[1] == "1":
     repos.append("vinai/PhoWhisper-large")
 
 for repo in repos:
-    path = snapshot_download(repo)
-    print(f"[OK] {repo} -> {path}")
+    try:
+        path = snapshot_download(repo)
+        print(f"[OK] {repo} -> {path}")
+    except Exception as exc:  # repo gated/lỗi mạng: không chặn cài đặt
+        print(f"[BỎ QUA] {repo}: {str(exc).splitlines()[0][:160]}")
 PY
 
 log "HOÀN TẤT. Đặt VIENEU_VENV=${VIENEU_VENV} và HF_HOME=${HF_HOME} khi chạy AI_Video_Studio."

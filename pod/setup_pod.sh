@@ -654,8 +654,9 @@ if tts_id:
     models.append(tts_id)
 if cfg.get("asr", {}).get("enabled", True):
     asr_id = cfg["asr"].get("model_id", "vinai/PhoWhisper-large")
-    if asr_id and asr_id not in models:
-        models.append(asr_id)
+    for mid in [asr_id] + list(cfg["asr"].get("fallback_model_ids") or []):
+        if mid and mid not in models:
+            models.append(mid)
 print(",".join(models))
 PY
 )"
@@ -800,6 +801,11 @@ if (( HAS_VOLUME == 1 )) && [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]] && [[ "${COMF
     avail="$(df --output=avail -B1 "${LOCAL_COMFY_MODELS}" | tail -1 | tr -d ' ')"
     if (( avail - size > reserve )); then
       rm -f "${dst}" "${dst}.part"
+      # /workspace cùng ổ với container (không có volume thật): hard link, không tốn thêm chỗ.
+      if [[ "$(stat -c %d "${COMFY_MODELS}")" == "$(stat -c %d "${LOCAL_COMFY_MODELS}")" ]] && ln -f "${src}" "${dst}" 2>/dev/null; then
+        echo "[HARDLINK] ${rel}"
+        continue
+      fi
       if cp "${src}" "${dst}.part" && mv -f "${dst}.part" "${dst}"; then
         echo "[CHÉP] ${rel} ($((size / 1024 / 1024)) MiB)"
         continue

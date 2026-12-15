@@ -111,6 +111,7 @@ tts:
 asr:
   enabled: true
   model_id: "vinai/PhoWhisper-large"
+  fallback_model_ids: ["openai/whisper-large-v3-turbo"]   # PhoWhisper bị gated -> dùng Whisper
   batch_size: 8                 # dùng cho ASRChecker.transcribe_batch()
   max_cer: 0.15                 # tỷ lệ sai ký tự tối đa (tên riêng Hán Việt trong bible/glossary được bỏ qua)
   max_attempts: 3
