@@ -9,7 +9,65 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.utils import log
+
 _CACHE: Optional[Dict[str, Any]] = None
+DISK_WARN_GB: float = 60.0
+
+
+def _existing_ancestor(path: str) -> str:
+    cur = os.path.abspath(path or "/")
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur or "/"
+
+
+def disk_usage_gb(path: str = "/") -> Dict[str, float]:
+    """Đo dung lượng ổ đĩa (GB) chứa `path`. Mặc định `/` (container disk trên Linux)."""
+    target = _existing_ancestor(path)
+    usage = shutil.disk_usage(target)
+    gb = 1024 ** 3
+    free_gb = round(usage.free / gb, 1)
+    total_gb = round(usage.total / gb, 1)
+    used_gb = round(usage.used / gb, 1)
+    override = os.environ.get("AI_STUDIO_DISK_FREE_GB")
+    if override:
+        try:
+            free_gb = round(float(override), 1)
+        except ValueError:
+            pass
+    return {"free_gb": free_gb, "total_gb": total_gb, "used_gb": used_gb}
+
+
+def check_disk_space(path: str = "/", min_free_gb: float = DISK_WARN_GB) -> Dict[str, Any]:
+    """Kiểm tra dung lượng trống container disk; cảnh báo khi < `min_free_gb` (mặc định 60 GB)."""
+    stats = disk_usage_gb(path)
+    free_gb = stats["free_gb"]
+    low = free_gb < float(min_free_gb)
+    warning = (
+        f"Ổ đĩa container ({_existing_ancestor(path)}) chỉ còn {free_gb:.1f} GB trống "
+        f"(< {min_free_gb:.0f} GB); cần dọn cache hoặc tăng container disk."
+        if low
+        else ""
+    )
+    return {
+        "path": _existing_ancestor(path),
+        **stats,
+        "min_free_gb": float(min_free_gb),
+        "low": low,
+        "warning": warning,
+    }
+
+
+def warn_if_low_disk(path: str = "/", min_free_gb: float = DISK_WARN_GB) -> Dict[str, Any]:
+    """Đo ổ đĩa và ghi log cảnh báo nếu dung lượng trống < `min_free_gb`."""
+    info = check_disk_space(path=path, min_free_gb=min_free_gb)
+    if info["low"]:
+        log(info["warning"], "Cảnh báo")
+    return info
 
 
 def _ram_gb() -> float:
@@ -35,11 +93,22 @@ def _ram_gb() -> float:
     return round(total, 1)
 
 
-def detect(refresh: bool = False) -> Dict[str, Any]:
+def detect(refresh: bool = False, disk_path: str = "/", min_disk_gb: float = DISK_WARN_GB) -> Dict[str, Any]:
     global _CACHE
     if _CACHE is not None and not refresh:
         return _CACHE
-    info: Dict[str, Any] = {"gpu": "", "vram_gb": 0.0, "ram_gb": _ram_gb()}
+    disk = check_disk_space(path=disk_path, min_free_gb=min_disk_gb)
+    info: Dict[str, Any] = {
+        "gpu": "",
+        "vram_gb": 0.0,
+        "ram_gb": _ram_gb(),
+        "disk_free_gb": disk["free_gb"],
+        "disk_total_gb": disk["total_gb"],
+        "disk_low": disk["low"],
+        "disk_warning": disk["warning"],
+    }
+    if disk["low"]:
+        log(disk["warning"], "Cảnh báo")
     override = os.environ.get("AI_STUDIO_VRAM_GB")
     if override:
         info["vram_gb"] = float(override)

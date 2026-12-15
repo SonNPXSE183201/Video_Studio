@@ -4,17 +4,19 @@ Kết quả LLM (meta) được cache; prompt được ghép lại mỗi lần c
 overrides, nên sửa Bible/overrides có hiệu lực ngay mà không phải gọi lại LLM.
 """
 import json
+import os
 import re
 from typing import Any, Callable, Dict, List, Optional
 
 from core.character_registry import CharacterRegistry
 from core.location_registry import LocationRegistry
+from core.prop_registry import PropRegistry
 from core.ollama_client import OllamaClient
 from core.utils import fingerprint, log
 
 
 class SceneDirector:
-    VERSION = 6
+    VERSION = 7
     VALID_SHOTS = {"close_up", "medium_shot", "wide_shot", "action_shot", "over_shoulder", "insert"}
     VALID_POPULATIONS = {"none", "single", "pair", "group", "crowd"}
     VALID_TIMES = {"day", "night", "dawn", "dusk", "indoor"}
@@ -28,6 +30,7 @@ class SceneDirector:
         art: Dict[str, Any],
         series: Dict[str, Any],
         cfg: Dict[str, Any],
+        props: Optional[PropRegistry] = None,
     ):
         self.ollama = ollama
         self.chars = characters
@@ -36,6 +39,11 @@ class SceneDirector:
         self.art = art
         self.series = series
         self.cfg = cfg
+        self.props = props
+        self.summary_path = str(cfg.get("chapter_summary_path") or os.path.join(
+            os.path.dirname(os.path.abspath(characters.filepath)), "chapter_summaries.json"
+        ))
+        self._rolling_summary: Dict[str, Any] = {}
         self.batch_size = max(1, int(cfg.get("batch_size", 6)))
         self.max_visible = max(1, int(cfg.get("max_visible_characters", 2)))
         self.allow_crowds = bool(cfg.get("allow_crowds", False))
@@ -50,6 +58,7 @@ class SceneDirector:
             self.series.get("setting_en"),
             {k: self.cfg.get(k) for k in ("batch_size", "scene_target_chars", "scene_max_chars", "max_visible_characters", "allow_crowds")},
             self.ollama.model,
+            getattr(self.ollama, "vision_model", ""),
         )
 
     def _world_brief(self) -> str:
@@ -79,30 +88,44 @@ class SceneDirector:
     def discover_bible(self, paragraphs: List[str], chapter: int) -> None:
         system = (
             "You are the continuity editor of a film adaptation of a Vietnamese web novel. "
-            "Build a persistent bible of people and places. Reuse an existing id when a name or "
+            "Build a persistent bible of people, places, and recurring story-critical props. Reuse an existing id when a name or "
             "alias matches; resolve titles and nicknames to one identity. Do not invent facts the "
             "text contradicts, but when appearance is unstated, propose a plausible look that "
-            "fits the role, age and world, then keep it stable. Ignore animals and objects. "
+            "fits the role, age and world, then keep it stable. Track important objects and spirit beasts. "
             "Write visual descriptions in concise concrete English. Return strict JSON only.\n"
             + self._world_brief()
         )
         scan_chars = max(2000, int(self.cfg.get("character_scan_chars", 9000)))
-        touched_chars, touched_locs = set(), set()
+        touched_chars, touched_locs, touched_props = set(), set(), set()
         for index, window in enumerate(self._windows(paragraphs, scan_chars), start=1):
+            char_context_ids = self._relevant_character_ids(window, list(touched_chars))
+            norm_window = self.chars._normalise(window)
+            loc_context_ids = [loc_id for loc_id, data in self.locs.locations.items()
+                               if any(self.chars._normalise(n) in norm_window for n in [data.get("name", ""), *data.get("aliases", [])] if n)]
+            loc_context_ids.extend(loc_id for loc_id in touched_locs if loc_id not in loc_context_ids)
+            prop_context_ids = []
+            if self.props:
+                prop_context_ids = [prop_id for prop_id, data in self.props.props.items()
+                                    if any(self.chars._normalise(n) in norm_window for n in [data.get("name", ""), *data.get("aliases", [])] if n)]
+                prop_context_ids.extend(prop_id for prop_id in touched_props if prop_id not in prop_context_ids)
             prompt = (
                 f"CHAPTER {chapter}, PART {index}\n"
-                f"KNOWN CHARACTERS:\n{self.chars.build_llm_context(80) or '(none)'}\n\n"
-                f"KNOWN LOCATIONS:\n{self.locs.build_llm_context(40) or '(none)'}\n\n"
+                f"ACTIVE/RETRIEVED CHARACTERS:\n{self.chars.build_llm_context(only_ids=char_context_ids) or '(none)'}\n\n"
+                f"RETRIEVED LOCATIONS:\n{self.locs.build_llm_context(only_ids=loc_context_ids) or '(none)'}\n\n"
+                f"RETRIEVED PROPS:\n{self.props.build_llm_context(only_ids=prop_context_ids) if self.props else '(none)'}\n\n"
                 f"STORY TEXT:\n{window}\n\n"
                 "Return:\n"
                 '{"characters":[{"id":"existing_id_or_empty","canonical_name":"Vietnamese name",'
                 '"aliases":["other names/titles"],"gender":"male|female|unknown",'
-                '"role":"main|supporting|minor","age_en":"e.g. early 20s",'
+                '"role":"main|support|minor","age_en":"e.g. early 20s",'
+                '"age_group":"child|teen|young|adult|elder|unknown",'
                 '"appearance_en":"permanent face, hair, build, skin, distinctive marks",'
-                '"outfit_en":"clothes in this part, matching the world and era"}],'
+                '"outfit_en":"clothes in this part, matching the world and era","outfit_changed":true}],'
                 '"locations":[{"id":"existing_id_or_empty","name":"Vietnamese place name",'
                 '"aliases":[],"description_en":"stable visual description: architecture, '
-                'materials, layout, light"}]}'
+                'materials, layout, light","state_en":"current condition, season, weather or empty"}],"props":[{"id":"existing_id_or_empty",'
+                '"name":"Vietnamese prop","aliases":[],"category":"weapon|artifact|pill|talisman|spirit_beast|system_hud|jade_slip",'
+                '"visual_en":"materials, glow, markings and scale","owner_char_id":"id or empty"}]}'
             )
             result = self.ollama.generate_json(prompt, system_prompt=system)
             if not isinstance(result, dict):
@@ -118,9 +141,20 @@ class SceneDirector:
                     loc_id = self.locs.upsert(profile, chapter)
                     if loc_id:
                         touched_locs.add(loc_id)
+            if self.props:
+                for profile in result.get("props") or []:
+                    if isinstance(profile, dict):
+                        owner = profile.get("owner_char_id") or profile.get("owner")
+                        if owner:
+                            profile["owner_char_id"] = self.chars.resolve_character(owner) or str(owner)
+                        prop_id = self.props.upsert(profile, chapter)
+                        if prop_id:
+                            touched_props.add(prop_id)
         self.chars.save()
         self.locs.save()
-        log(f"Bible chương {chapter}: {len(touched_chars)} nhân vật, {len(touched_locs)} địa điểm.", "Đạo diễn")
+        if self.props:
+            self.props.save()
+        log(f"Bible chương {chapter}: {len(touched_chars)} nhân vật, {len(touched_locs)} địa điểm, {len(touched_props)} đạo cụ.", "Đạo diễn")
 
     # ---------------------------------------------------------- scene split
     @staticmethod
@@ -137,6 +171,7 @@ class SceneDirector:
                         "index": len(scenes) + 1,
                         "chunk_ids": [c["id"] for c in current],
                         "text": " ".join(c["display"] for c in current),
+                        "audio_chunks": current[:],
                     }
                 )
             current, length = [], 0
@@ -145,9 +180,14 @@ class SceneDirector:
             size = len(chunk["display"])
             new_paragraph = bool(current) and chunk["para"] != current[-1]["para"]
             title_only = bool(current) and all(c.get("is_title") for c in current)
-            if current and not title_only and (
-                length + size > max_chars or (new_paragraph and length >= target_chars)
-            ):
+            prior = current[-1] if current else {}
+            speaker_turn = bool(current) and (chunk.get("speaker_name") or chunk.get("speaker_id")) != (prior.get("speaker_name") or prior.get("speaker_id")) and (chunk.get("kind") == "dialogue" or prior.get("kind") == "dialogue")
+            dialogue_turn = bool(current) and new_paragraph and chunk.get("kind") == "dialogue" and prior.get("kind") == "dialogue"
+            speech_boundary = bool(current) and chunk.get("kind") != prior.get("kind") and (chunk.get("kind") == "dialogue" or prior.get("kind") == "dialogue")
+            time_jump = bool(re.search(r"\b(?:vài ngày sau|ba ngày sau|hôm sau|sáng hôm sau|nửa nén hương sau|lúc này|cùng lúc đó|chớp mắt đã)\b", chunk.get("display", ""), re.I))
+            place_shift = bool(re.search(r"\b(?:đến|tới|trở lại|rời khỏi|bước vào|đi vào)\s+(?:w+\s+){0,3}(?:điện|đường|sảnh|phòng|động phủ|tông|thành|núi|viện|lầu|cốc)\b", chunk.get("display", ""), re.I))
+            hard_boundary = chunk.get("scene_break_before") or speaker_turn or dialogue_turn or speech_boundary or time_jump or place_shift
+            if current and not title_only and (hard_boundary or length + size > max_chars or (new_paragraph and length >= target_chars)):
                 close()
             current.append(chunk)
             length += size
@@ -179,7 +219,7 @@ class SceneDirector:
             "standing and posing. Characters are always doing something with their hands, body or "
             "with each other (handing over, pointing, arguing, walking, eating, writing, opening). "
             "Vary shots like an editor: wide establishing shot when the place changes, insert shot "
-            "for key objects, medium shot for actions, close_up for emotion. "
+            "for key objects, medium shot for actions, close_up for emotion; alternate wide, medium and close-up across adjacent scenes. "
             "Dialogue: when a character speaks a quoted line, set speaker_id to that character and "
             "usually frame the speaker alone (population single, close_up or medium_shot) talking to "
             "someone off-screen; use a pair shot only for physical interaction. "
@@ -192,6 +232,14 @@ class SceneDirector:
 
     def _relevant_character_ids(self, text: str, recent: List[str]) -> List[str]:
         ids = self.chars.identify_characters_in_text(text)
+        lowered = self.chars._normalise(text)
+        # Lexical retrieval catches descriptive aliases and relevant bible records
+        # that are not among the most recently mentioned characters.
+        for char_id, data in self.chars.characters.items():
+            terms = [data.get("ten_chuan", ""), *data.get("ten_goi_khac", [])]
+            if any(self.chars._normalise(term) and self.chars._normalise(term) in lowered for term in terms):
+                if char_id not in ids:
+                    ids.append(char_id)
         for char_id in recent:
             if char_id not in ids:
                 ids.append(char_id)
@@ -202,17 +250,141 @@ class SceneDirector:
         for char_id in mains:
             if char_id not in ids:
                 ids.append(char_id)
-        return ids[:25]
+        return ids
+
+    def attribute_audio_chunks(self, chunks: List[Dict[str, Any]], chapter: int) -> List[Dict[str, Any]]:
+        """Assign each audio chunk a speech kind and, where grounded, a character speaker."""
+        unresolved = []
+        for chunk in chunks:
+            kind = chunk.get("kind") or ("dialogue" if chunk.get("dialogue") else "narration")
+            if kind not in {"narration", "dialogue", "inner_thought", "system"}:
+                kind = "narration"
+            chunk["kind"] = kind
+            name = chunk.get("speaker_name")
+            speaker = self.chars.resolve_character(name) if name else None
+            if kind == "system":
+                speaker = None
+            if speaker:
+                chunk["speaker_id"] = speaker
+            elif kind in {"dialogue", "inner_thought"}:
+                unresolved.append(chunk)
+            else:
+                chunk["speaker_id"] = None
+        if unresolved:
+            active_text = " ".join(str(c.get("display", "")) for c in chunks)
+            active_ids = self._relevant_character_ids(active_text, [])
+            cast = self.chars.build_llm_context(only_ids=active_ids)
+            payload = [{"chunk_id": c.get("id"), "text": c.get("display", ""), "kind": c["kind"]} for c in unresolved]
+            prompt = (
+                f"Chapter {chapter}. Attribute each dialogue/thought chunk to a known character.\n"
+                f"CAST (id, name, aliases, gender, age group, role):\n{cast or '(unknown)'}\n"
+                f"CHUNKS:\n{json.dumps(payload, ensure_ascii=False)}\n"
+                "Use Vietnamese xưng hô: lão phu/lão hủ usually elderly male; lão thân elderly female; "
+                "bổn tọa/bổn tôn often a senior; tiểu nữ/nô tỳ/thiếp feminine; tiểu tử/tại hạ/đệ tử often young male; "
+                "ký chủ is commonly addressed by the system. Use adjacent turns, addressees, and explicit X nói: cues. "
+                "Do not guess when unclear. Return JSON: {\"speakers\":[{\"chunk_id\":0,\"speaker_id\":\"known id or empty\","
+                "\"gender\":\"male|female|unknown\",\"age_group\":\"child|teen|young|adult|elder|unknown\",\"confidence\":0.0}]}"
+            )
+            result = self.ollama.generate_json(prompt, system_prompt="You are a careful Vietnamese dialogue attribution editor. Return strict JSON only.")
+            attributed = {str(x.get("chunk_id")): x for x in (result.get("speakers", []) if isinstance(result, dict) else []) if isinstance(x, dict)}
+            for chunk in unresolved:
+                item = attributed.get(str(chunk.get("id")), {})
+                speaker = self.chars.resolve_character(item.get("speaker_id"))
+                if speaker:
+                    chunk["speaker_id"] = speaker
+                    chunk["speaker_gender"] = self.chars.get_gender(speaker)
+                    chunk["age_group"] = self.chars.get_age_group(speaker)
+                else:
+                    chunk["speaker_id"] = None
+                    chunk["speaker_gender"] = str(item.get("gender") or "unknown")
+                    chunk["age_group"] = str(item.get("age_group") or "unknown")
+        for chunk in chunks:
+            speaker = chunk.get("speaker_id")
+            if speaker:
+                chunk["speaker_gender"] = self.chars.get_gender(speaker)
+                chunk["age_group"] = self.chars.get_age_group(speaker)
+            else:
+                chunk.setdefault("speaker_gender", "unknown")
+                chunk.setdefault("age_group", "unknown")
+        return chunks
+
+    def _load_rolling_summary(self, chapter: int) -> None:
+        try:
+            with open(self.summary_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            self._rolling_summary = {}
+            return
+        entries = data.get("chapters", {}) if isinstance(data, dict) else {}
+        eligible = []
+        if isinstance(entries, dict):
+            for key, value in entries.items():
+                try:
+                    number = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if number < chapter and isinstance(value, dict):
+                    eligible.append((number, value))
+        self._rolling_summary = max(eligible, key=lambda item: item[0])[1] if eligible else {}
+
+    def _save_chapter_summary(self, scenes: List[Dict[str, Any]], chapter: int) -> None:
+        source = "\n".join(f"- {s.get('text', '')}" for s in scenes)
+        cast = sorted({cid for s in scenes for cid in s.get("meta", {}).get("visible_character_ids", [])})
+        places = [s.get("meta", {}).get("location_id") for s in scenes if s.get("meta", {}).get("location_id")]
+        prompt = (
+            f"Summarize Chapter {chapter} for continuity into the next chapter. Keep 2-4 concise English sentences. "
+            "Return JSON with summary_en and arc_state (character_positions, current_time, goals, relationships).\n"
+            f"Active character ids: {cast}; last/current place ids: {places[-4:]}; scenes:\n{source[-12000:]}"
+        )
+        answer = self.ollama.generate_json(prompt, system_prompt="You maintain a factual series continuity summary. Return strict JSON only.")
+        summary = answer if isinstance(answer, dict) else {
+            "summary_en": " ".join(s.get("text", "") for s in scenes[-3:])[:1200],
+            "arc_state": {"active_character_ids": cast, "current_location_id": places[-1] if places else None},
+        }
+        summary.update({"chapter": chapter, "active_character_ids": cast,
+                        "current_location_id": places[-1] if places else None})
+        try:
+            with open(self.summary_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            data = {"chapters": {}}
+        if not isinstance(data, dict):
+            data = {"chapters": {}}
+        data.setdefault("chapters", {})[str(chapter)] = summary
+        os.makedirs(os.path.dirname(self.summary_path) or ".", exist_ok=True)
+        temp = self.summary_path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(temp, self.summary_path)
+        self._rolling_summary = summary
 
     def _ask_batch(self, batch: List[Dict[str, Any]], chapter: int, history: List[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
         text = " ".join(s["text"] for s in batch)
         recent_ids = [h["focus"] for h in history[-3:] if h.get("focus")]
         char_ids = self._relevant_character_ids(text, recent_ids)
+        loc_ids = []
+        for loc_id, data in self.locs.locations.items():
+            if any(self.chars._normalise(name) in self.chars._normalise(text)
+                   for name in [data.get("name", ""), *data.get("aliases", [])] if name):
+                loc_ids.append(loc_id)
+        for entry in history[-3:]:
+            loc = entry.get("location_id")
+            if loc and loc not in loc_ids:
+                loc_ids.append(loc)
+        prop_ids = []
+        if self.props:
+            for prop_id, data in self.props.props.items():
+                if any(self.chars._normalise(name) in self.chars._normalise(text)
+                       for name in [data.get("name", ""), *data.get("aliases", [])] if name):
+                    prop_ids.append(prop_id)
         payload = [{"scene_index": s["index"], "text": s["text"]} for s in batch]
+        rolling = self._rolling_summary.get("summary_en") or self._rolling_summary.get("summary") or "(no prior chapter summary)"
         prompt = (
             f"CHAPTER {chapter}\n"
-            f"CHARACTER BIBLE:\n{self.chars.build_llm_context(25, char_ids) or '(none)'}\n\n"
-            f"LOCATION BIBLE:\n{self.locs.build_llm_context(60) or '(none)'}\n\n"
+            f"ROLLING SERIES CONTEXT:\n{rolling}\nARC STATE: {json.dumps(self._rolling_summary.get('arc_state', {}), ensure_ascii=False)}\n\n"
+            f"ACTIVE AND RETRIEVED CHARACTER BIBLE:\n{self.chars.build_llm_context(only_ids=char_ids) or '(none)'}\n\n"
+            f"RETRIEVED LOCATION BIBLE:\n{self.locs.build_llm_context(only_ids=loc_ids) or '(none)'}\n\n"
+            f"RETRIEVED PROP BIBLE:\n{self.props.build_llm_context(only_ids=prop_ids) if self.props else '(none)'}\n\n"
             f"PREVIOUS SCENES: {json.dumps(history[-2:], ensure_ascii=False) if history else 'none'}\n\n"
             f"SCENES:\n{json.dumps(payload, ensure_ascii=False)}\n\n"
             "Return one result per scene:\n"
@@ -239,6 +411,7 @@ class SceneDirector:
         return parsed
 
     def direct(self, scenes: List[Dict[str, Any]], chapter: int) -> List[Dict[str, Any]]:
+        self._load_rolling_summary(chapter)
         results: List[Dict[str, Any]] = []
         history: List[Dict[str, Any]] = []
         previous: Dict[str, Any] = {}
@@ -256,10 +429,28 @@ class SceneDirector:
             for scene in batch:
                 raw = parsed.get(scene["index"])
                 meta = self._validate(scene, raw or {}, previous)
+                # Establishing, action and emotional coverage alternate in a readable
+                # wide / medium / close rhythm across adjacent shots.
+                shot = ("wide_shot", "medium_shot", "close_up")[(len(results)) % 3]
+                meta["shot_type"] = shot
+                meta["shot_size"] = shot
                 meta["fallback"] = raw is None
                 if raw is None:
                     log(f"Cảnh {scene['index']}: LLM không trả kết quả, dùng suy luận dự phòng.", "Cảnh báo")
                 results.append({**scene, "meta": meta})
+                for chunk in scene.get("audio_chunks", []):
+                    chunk.setdefault("kind", "dialogue" if chunk.get("dialogue") else "narration")
+                    speaker = self.chars.resolve_character(chunk.get("speaker_name")) if chunk.get("speaker_name") else None
+                    if chunk.get("kind") in {"dialogue", "inner_thought"}:
+                        if not speaker:
+                            speaker = self.chars.resolve_character(chunk.get("speaker_id"))
+                        if not speaker and isinstance(raw, dict):
+                            speaker = self.chars.resolve_character(raw.get("speaker_id"))
+                        if not speaker:
+                            speaker = meta.get("speaker_id")
+                    chunk["speaker_id"] = speaker
+                    chunk["speaker_gender"] = self.chars.get_gender(speaker) if speaker else "unknown"
+                    chunk["age_group"] = self.chars.get_age_group(speaker) if speaker else "unknown"
                 previous = meta
                 history.append(
                     {
@@ -270,6 +461,7 @@ class SceneDirector:
                     }
                 )
             log(f"Đã đạo diễn {min(start + self.batch_size, total)}/{total} cảnh", "Đạo diễn")
+        self._save_chapter_summary(results, chapter)
         return results
 
     @staticmethod
@@ -351,6 +543,8 @@ class SceneDirector:
             "motion_priority": priority,
             "props_en": str(ai.get("props_en") or "").strip(),
             "speaker_id": speaker,
+            "speaker_gender": self.chars.get_gender(speaker) if speaker else "unknown",
+            "speaker_age_group": self.chars.get_age_group(speaker) if speaker else "unknown",
             "action_beats_en": beats[:4],
         }
 
@@ -414,6 +608,12 @@ class SceneDirector:
                     parts.append(value)
             if meta.get("props_en"):
                 parts.append(f"clearly visible: {meta['props_en']}")
+                if self.props:
+                    text_norm = self.chars._normalise(scene["text"])
+                    for prop in self.props.props.values():
+                        names = [prop.get("name", ""), *prop.get("aliases", [])]
+                        if any(self.chars._normalise(name) in text_norm for name in names if name) and prop.get("visual_en"):
+                            parts.append(str(prop["visual_en"]))
             positions = ["on the left", "on the right"] if len(ids) == 2 else [""]
             for index, char_id in enumerate(ids):
                 identity = self.chars.get_character_prompt(char_id, chapter)
@@ -421,8 +621,11 @@ class SceneDirector:
                     where = positions[index] if index < len(positions) else ""
                     parts.append(f"{('person ' + where).strip()}: {identity}")
             location = self.locs.description(meta.get("location_id")) or meta.get("location_en", "")
+            location_state = self.locs.state_at(meta.get("location_id"), chapter)
             if location:
                 parts.append(f"setting: {location}")
+            if location_state:
+                parts.append(f"current location state: {location_state}")
             light = f"{meta.get('time_of_day', 'day')} lighting"
             if meta.get("mood_en"):
                 light += f", {meta['mood_en']}"
@@ -473,12 +676,52 @@ class SceneDirector:
                     (self.style.get("population_negative") or {}).get(meta["population_mode"], ""),
                 ) if p
             )
-            refs = [self.chars.get_reference_image(cid) for cid in ids]
-            refs = [r for r in refs if r][:2] if len([r for r in refs if r]) == len(ids) else []
+            anchor_id = meta.get("focus_character_id") or (ids[0] if ids else None)
+            refs: List[str] = []
+            if anchor_id:
+                face_ref = self.chars.get_reference_image(anchor_id)
+                outfit_ref = self.chars.get_outfit_reference(anchor_id, chapter)
+                if face_ref: refs.append(face_ref)
+                if outfit_ref: refs.append(outfit_ref)
+            location_ref = self.locs.get_reference_image(meta.get("location_id")) if meta.get("location_id") else None
+            if location_ref: refs.append(location_ref)
+            if self.props:
+                text_norm = self.chars._normalise(scene["text"])
+                for prop_id, prop in self.props.props.items():
+                    names = [prop.get("name", ""), *prop.get("aliases", [])]
+                    if any(self.chars._normalise(name) in text_norm for name in names if name):
+                        ref = self.props.get_reference_image(prop_id)
+                        if ref: refs.append(ref)
+            if len(ids) > 1:
+                other_id = next((cid for cid in ids if cid != anchor_id), None)
+                other_ref = self.chars.get_reference_image(other_id) if other_id else None
+                if other_ref: refs.append(other_ref)
+            qa_refs = list(dict.fromkeys(refs))
+            refs = qa_refs[:3]
+            character_bible = "; ".join(
+                f"{cid} ({self.chars.characters.get(cid, {}).get('ten_chuan', cid)}): {self.chars.characters.get(cid, {}).get('ngoai_hinh_en', '')}"
+                for cid in ids
+            )
+            outfit_bible = "; ".join(
+                f"{cid}: {self.chars.get_outfit(cid, chapter)}" for cid in ids if self.chars.get_outfit(cid, chapter)
+            )
+            location_bible = "; ".join(x for x in (location, location_state) if x)
+            prop_bible_items = []
+            if self.props:
+                text_norm = self.chars._normalise(scene["text"])
+                for prop in self.props.props.values():
+                    names = [prop.get("name", ""), *prop.get("aliases", [])]
+                    if any(self.chars._normalise(name) in text_norm for name in names if name) and prop.get("visual_en"):
+                        prop_bible_items.append(f"{prop.get('name')}: {prop['visual_en']}")
             compiled.append(
                 {
                     **scene,
                     "meta": meta,
+                    "character_bible": character_bible,
+                    "outfit_bible": outfit_bible,
+                    "location_bible": location_bible,
+                    "prop_bible": "; ".join(prop_bible_items),
+                    "qa_reference_images": qa_refs,
                     "positive": positive,
                     "negative": negative,
                     "motion_prompt": motion_prompt,

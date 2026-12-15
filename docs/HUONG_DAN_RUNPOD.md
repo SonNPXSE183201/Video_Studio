@@ -1,32 +1,37 @@
 # Hướng dẫn chạy AI Video Studio trên RunPod
 
-> Cập nhật 20/11/2026: chế độ phim (Wan 2.2 14B + nhép miệng S2V), tự chọn model và mức chất lượng theo pod, Google Drive theo ID thư mục, đánh dấu `.done`, volume Global.
+> Cập nhật: phong cách **donghua 3D tiên hiệp (`donghua_3d`)**, giọng đọc **VieNeu-TTS v3 Turbo** (narrator **Ngọc Huyền** + khóa giọng từng nhân vật `per_character`), **pod chỉ dùng Container Disk** (không cần network volume, đồng bộ trạng thái bền vững `_state/` qua Google Drive), **chế độ pilot (`--max-scenes N`)**, và các lệnh mới (`voices`, `sync`).
 
 ## 0. Tóm tắt nhanh
 
 | Việc | Lệnh / thao tác |
 |---|---|
-| Lần đầu (pod mới) | Mở Jupyter → kéo `rclone.conf` vào `workspace` → Terminal: `curl -fsSL https://raw.githubusercontent.com/SonNPXSE183201/Video_Studio/main/pod/bootstrap.sh \| bash` (40–60 phút) |
-| Mỗi lần Start lại pod | Đúng lệnh bootstrap trên (10–20 phút, không tải lại model) |
-| Kiểm tra | `cd /root/AI_Video_Studio && bash run.sh check` |
-| Tạo dự án | `bash run.sh new "Tên Truyện" --from /workspace/upload` |
-| Thử Drive | `bash run.sh drive ten_truyen` |
-| Làm video, xong tự tắt pod | `nohup bash run.sh run ten_truyen --stop-pod > /workspace/run.log 2>&1 &` |
-| Xem tiến độ | `tail -f /workspace/run.log` hoặc `bash run.sh status ten_truyen` |
+| Pod mới (chỉ Container Disk ≥ 250 GB) | Đặt `rclone.conf` vào `/root/AI_Video_Studio/rclone.conf` (hoặc đặt biến môi trường `RCLONE_CONF_B64`) → Terminal: `curl -fsSL https://raw.githubusercontent.com/SonNPXSE183201/Video_Studio/main/pod/bootstrap.sh \| bash` |
+| Kiểm tra hệ thống & giọng VieNeu | `cd /root/AI_Video_Studio && bash run.sh check && bash run.sh voices` |
+| Kéo dự án cũ từ Drive về pod mới | `bash run.sh sync "Tên Truyện" pull [--chapters-folder input_chapters]` |
+| Tạo dự án mới | `bash run.sh new "Tên Truyện" --from /root/upload` |
+| Thử kết nối Drive | `bash run.sh drive ten_truyen` |
+| **Chạy thử Pilot (3 cảnh đầu)** | `bash run.sh run ten_truyen --chapters 1 --max-scenes 3` (xuất `Chuong_0001_pilot.mp4` + upload Drive, **không** `.done`) |
+| Làm phim full, xong tự tắt pod | `nohup bash run.sh run ten_truyen --stop-pod > /root/run.log 2>&1 &` |
+| Xem tiến độ | `tail -f /root/run.log` hoặc `bash run.sh status ten_truyen` |
 
-## 1. Tài khoản và volume
+## 1. Kiến trúc lưu trữ: Container-disk-only + Google Drive `_state/`
 
-**Volume Global `ai_video_studio`**, gắn tại `/workspace`, đã tạo sẵn trên tài khoản hiện tại.
+Tool chạy hoàn toàn **không cần Network/Global Volume** — chỉ cần **Container Disk ≥ 250 GB** trên RunPod:
+- Toàn bộ runtime, ComfyUI, Ollama, `/opt/vieneu-venv` và model đặt tại `/opt/ai-video-studio-runtime` (ổ NVMe nội bộ của pod, đọc/ghi rất nhanh).
+- Dự án đặt tại `/root/AI_Video_Studio/projects/<du_an>/`.
+- **Trạng thái bền vững** (Story Bible `characters.json`, `locations.json`, `props.json`, `chapter_summaries.json`, `glossary.json`, ảnh mẫu `refs/`, `series.yaml`, `overrides.yaml`, dấu `.done`, `episodes.json`) được tự động đồng bộ qua Google Drive (`AI_Video_Studio/<Tên truyện>/_state/`):
+  - **Đầu lệnh `run`:** tự `pull_state` từ Drive và nạp lại Bible/ảnh mẫu.
+  - **Trong lúc chạy:** tự `push_state` sau khi khóa giọng / casting ảnh mẫu, sau mỗi chương, sau khi ghép tập và trong khối `finally` trước khi tắt pod.
+- **Cảnh báo dung lượng ổ:** tool tự đo ổ container và cảnh báo khi trống `< 60 GB` (`runpod.min_disk_free_gb`).
+- **Tương thích ngược:** nếu bạn vẫn gắn volume tại `/workspace`, `setup_pod.sh` tự nhận diện và dùng volume đó làm cache model như cũ (`USE_VOLUME_CACHE=0` để ép bỏ qua volume).
 
-| | Global (đang dùng) | Network volume |
+| | Container-disk-only (khuyên dùng) | Gắn Volume `/workspace` |
 |---|---|---|
-| Chi phí ~150 GB | 100 GB đầu miễn phí, sau đó $0.09/GB/tháng → **~$4.5/tháng**, cộng phí đọc/ghi | $0.07/GB/tháng, trả theo dung lượng đặt → ~$10.5/tháng |
-| Thuê GPU | **ở mọi vùng** | chỉ trong 1 datacenter |
-| Tốc độ đọc | ~170 MB/s (đo thực tế) | nhanh hơn, tùy datacenter |
-
-- Tốc độ volume **không ảnh hưởng tốc độ làm video**: setup chép model sang ổ container trước khi chạy. Nó chỉ làm mỗi lần bật pod lâu hơn vài phút.
-- Volume Global không cho đổi quyền file (`chmod`). Vì vậy code đặt ở `/root/AI_Video_Studio`; lệnh bootstrap đã tự xử lý.
-- Volume tính tiền cả khi pod đang tắt. Video được xóa sau khi lên Drive (`.done`), nên dung lượng chủ yếu là model.
+| Phí lưu trữ khi tắt pod | **$0/tháng** (không giữ volume) | ~$4.5–$10.5/tháng |
+| Thuê GPU | **ở mọi vùng, mọi tài khoản** | phụ thuộc vùng / tài khoản |
+| Khi Stop/Terminate pod | Mất container disk; bật pod mới chạy `bootstrap.sh` + `sync <ten> pull` là tiếp tục đúng chỗ dừng | Giữ cache model trên `/workspace` |
+| Tốc độ đọc model | Rất nhanh (NVMe nội bộ) + tải song song `hf_transfer` | Phải chép từ volume sang ổ container |
 
 ## 2. Chọn GPU
 
@@ -55,79 +60,112 @@ Các con số thời gian và chi phí là **ước tính**: Wan 14B và S2V ch�
 1. **Pods → Deploy.**
 2. **Template:** `PyTorch 2.8.0`, phiên bản **CUDA 12.8.1** (`runpod/pytorch:...-cu1281-torch280-ubuntu2404`).
 3. **Set overrides:**
-   - **Container disk 200 GB**: chỗ chép ~110 GB model cho nhanh.
+   - **Container disk ≥ 250 GB** (đủ chứa ComfyUI, Ollama, `/opt/vieneu-venv`, ~130 GB model và ≥ 60 GB trống để render).
    - Tích **Start Jupyter notebook** và **SSH terminal access**.
    - Cổng HTTP 8888.
-4. **GPU:** theo mục 2. Kiểm tra RAM ở khung bên phải.
-5. **Storage → Add volume:** chọn `ai_video_studio` (Global), mount `/workspace`. **Không được bỏ trống mục này.**
+   - *(Tùy chọn, rất tiện)* Trong **Environment Variables**, thêm `RCLONE_CONF_B64=<nội dung rclone.conf mã hóa base64>` để bootstrap tự ghi `/root/AI_Video_Studio/rclone.conf`.
+4. **GPU:** theo mục 2. Kiểm tra RAM ở khung bên phải (≥ 40 GB cho Wan 14B + S2V).
+5. **Storage:** **không bắt buộc gắn volume** (chế độ Container-disk-only). Nếu muốn tái dùng cache volume cũ thì vẫn có thể gắn vào `/workspace`.
 6. **Pod name:** ví dụ `video_studio`. **Instance pricing:** On-Demand.
 7. Bấm **Deploy Pod**.
 
-## 4. Cài đặt lần đầu
+## 4. Cài đặt trên pod mới
 
 1. **Pods** → bấm tên pod → **Connect** → **Jupyter Lab** (đợi Ready).
-2. Kéo thả vào thư mục `workspace` trong Jupyter. Gốc của Jupyter là `/`, nên `workspace` chính là `/workspace`.
-   - `rclone.conf`, lấy từ `D:\Dự án truyện\Tool\AI_Video_Studio\rclone.conf`. Remote trong file phải tên `gdrive`.
-   - Các file chương `.txt`, đặt trong thư mục `upload` mới tạo.
+2. Nếu chưa đặt `RCLONE_CONF_B64`, kéo `rclone.conf` (remote tên `gdrive`) vào `/root/AI_Video_Studio/rclone.conf` (hoặc `/workspace/rclone.conf` nếu gắn volume).
 3. Mở **Terminal** và chạy:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/SonNPXSE183201/Video_Studio/main/pod/bootstrap.sh | bash
-   cd /root/AI_Video_Studio && bash run.sh check
+   cd /root/AI_Video_Studio
+   bash run.sh check
+   bash run.sh voices
    ```
-   - Lần đầu mất 40–60 phút, chủ yếu để tải ~150 GB model vào volume (~45 MB/s).
-   - Muốn đóng trình duyệt mà vẫn cài: `(curl -fsSL .../bootstrap.sh | nohup bash > /workspace/bootstrap.out 2>&1 &)`, rồi theo dõi bằng `tail -f /workspace/setup.log`.
+   - `setup_pod.sh` tải model song song bằng `hf_transfer`, cài thêm venv cô lập `/opt/vieneu-venv` qua `pod/setup_vieneu.sh`, bỏ qua các file đã tồn tại và in bảng tổng kết thời gian + dung lượng ổ trống cuối quá trình cài.
    - Cài xong khi log in dòng `CÀI ĐẶT HOÀN TẤT`.
 
-**Setup tải những gì:** toàn bộ model, kể cả bản dự phòng cho pod yếu. Thuê pod mạnh hơn sau này không phải tải lại; chỉ tải thêm LLM của mức "cao"/"tối đa" một lần.
+**Setup tải những gì:**
 
 | Nhóm | Model |
 |---|---|
-| Vẽ ảnh | Qwen-Image-Edit 2509 + Lightning (chính), Qwen-Image + Lightning, SDXL (dự phòng) |
+| Vẽ ảnh (donghua 3D) | Qwen-Image-Edit 2509 + Lightning (chính, hỗ trợ tối đa 3 ảnh tham chiếu), Qwen-Image + Lightning, SDXL (dự phòng) |
 | Chuyển động | Wan 2.2 14B I2V (2 tầng + LightX2V), Wan 2.2 5B (pod yếu) |
-| Nhép miệng | Wan 2.2 S2V 14B + wav2vec2 |
+| Nhép miệng | Wan 2.2 S2V 14B + wav2vec2 (dùng track riêng từng speaker 16 kHz) |
 | Đạo diễn / kiểm ảnh | qwen2.5:14b, qwen2.5vl:7b (+ 32b/72b nếu pod đạt mức cao) |
-| Giọng đọc | OmniVoice, PhoWhisper-large |
+| Giọng đọc | **VieNeu-TTS v3 Turbo** (48 kHz, `/opt/vieneu-venv`, narrator **Ngọc Huyền** + các preset nhân vật), PhoWhisper-large (ASR), OmniVoice (dự phòng) |
 
-## 5. Google Drive
+## 5. Google Drive & cấu trúc thư mục (`AI_Video_Studio/`)
 
-- Mọi thứ upload vào thư mục có ID `1Y8HB6uJQXZDYvssRodvvNqzCrzMqsgP7` (`settings.yaml > upload.root_folder_id`).
-- Tool upload theo **ID thư mục** chứ không theo tên, để tránh lỗi tên tiếng Việt có dấu.
-- Mỗi bộ truyện có thư mục con mang tên truyện (lấy từ `series.yaml > title`, đổi được bằng `drive_folder`):
+- Mọi thứ đưa vào thư mục gốc **"Dự án truyện"** có ID `1zhjUmFAQ8lqrx_0pgXdAG_45G7kssl7i` (`settings.yaml > upload.root_folder_id`), nằm bên trong thư mục tổng **`AI_Video_Studio`** (`upload.base_folder: "AI_Video_Studio"`).
+- Tool upload theo **ID thư mục** để tránh lỗi tên tiếng Việt có dấu.
+- Mỗi bộ truyện có một thư mục con mang tên truyện (lấy từ `series.yaml > title`, đổi được bằng `drive_folder`):
 
 ```
-<thư mục Drive của bạn>/
-└── Nghịch Lưu Quang Âm/
-    ├── <du_an>_Tap001_Chuong0001-0010.mp4   video tập (ghép 10 chương)
-    ├── chapters/Chuong_0001.mp4              video từng chương (khi bật upload_chapters)
-    └── review/                               storyboard, thumbnail, báo cáo lỗi từng chương
+Dự án truyện (root_folder_id = 1zhjUmFAQ8lqrx_0pgXdAG_45G7kssl7i)/
+└── AI_Video_Studio/
+    └── <Tên truyện>/
+        ├── <du_an>_Tap001_Chuong0001-0010.mp4   video tập (ghép 10 chương)
+        ├── chapters/
+        │   ├── Chuong_0001_pilot.mp4            video chạy thử chế độ pilot (--max-scenes N)
+        │   └── Chuong_0001.mp4                  video từng chương (khi bật upload_chapters)
+        ├── review/                              storyboard, báo cáo lỗi từng chương (và bản _pilot)
+        └── _state/                              trạng thái bền vững (tự pull đầu phiên, push sau casting/chương/cuối phiên)
+            ├── series.yaml, overrides.yaml
+            ├── bible/                           characters.json (kèm voice_id), locations.json, props.json,
+            │                                    glossary.json, chapter_summaries.json
+            ├── refs/                            ảnh mẫu khuôn mặt, trang phục, địa điểm, đạo cụ
+            └── work/                            episodes.json, ch*/.done, ch*/state.json, ch*/scenes.json
 ```
 
-- **Thử kết nối:** `bash run.sh drive <du_an>` ghi file `_kiem_tra_ket_noi.txt` vào `review/`. Lần đầu chậm 20–30 giây vì rclone làm mới đăng nhập.
-- **`.done`:** tập đã lên Drive thì các chương của tập được đánh dấu `.done`, xóa ảnh/clip/audio/video trung gian (~1 GB/chương), và lần chạy sau tự bỏ qua. Muốn làm lại: `--force done`.
-- **Upload lỗi:** file vẫn được giữ trên pod, lần chạy sau thử lại.
+- **Thử kết nối:** `bash run.sh drive <du_an>` ghi file `_kiem_tra_ket_noi.txt` vào `AI_Video_Studio/<Tên truyện>/review/`.
+- **Đồng bộ state thủ công:**
+  - `bash run.sh sync "Tên Truyện" pull` — kéo `_state/` (và thư mục chương nếu cấu hình `chapters_folder` hoặc truyền `--chapters-folder ...`) về pod mới.
+  - `bash run.sh sync "Tên Truyện" push` — đẩy `_state/` hiện tại lên Drive.
+  - Bỏ qua sync khi test offline: thêm `--no-state-sync` vào lệnh `run` hoặc `redo`.
+- **`.done`:** tập đã lên Drive thì các chương của tập được đánh dấu `.done`, xóa ảnh/clip/audio/video trung gian (~1 GB/chương), và đẩy `.done` lên `_state/`. Muốn làm lại: `--force done`.
 
-## 6. Làm video
+## 6. Làm video: Phong cách 3D Donghua, VieNeu & Chế độ Pilot
 
+### Bước 1: Tạo dự án hoặc kéo từ Drive
 ```bash
 cd /root/AI_Video_Studio
-bash run.sh new "Nghịch Lưu Quang Âm" --from /workspace/upload   # nhập chương; giọng mặc định = clone_voice_clean
-bash run.sh run nghich_luu_quang_am --chapters 1 --until images    # xem thử ảnh trước (~30-40 phút)
-nohup bash run.sh run nghich_luu_quang_am --stop-pod > /workspace/run.log 2>&1 &   # chạy hết, xong tự tắt pod
+# Bộ truyện mới (mặc định art_style = donghua_3d, vẫn hỗ trợ anime_cn / 3d_donghua / cinematic_realistic)
+bash run.sh new "Nghịch Lưu Quang Âm" --from /root/upload
+
+# Hoặc tiếp tục bộ truyện đã chạy trước đó trên pod mới:
+bash run.sh sync "Nghịch Lưu Quang Âm" pull --chapters-folder input_chapters
 ```
 
-- **Giọng riêng cho một bộ truyện:** `bash run.sh new "Tên" --voice giong.wav` (kèm `giong.txt` ghi đúng từng chữ), hoặc `bash run.sh voice <du_an> giong.wav`.
-- **`--stop-pod`:** tắt pod qua RunPod API, dự phòng bằng `runpodctl`. Pod vẫn tắt kể cả khi không còn chương nào cần làm. Dữ liệu trên volume giữ nguyên.
-- **Kết quả trên pod:** `/workspace/video_studio_projects/<du_an>/output/`.
-  - `chapters/`: video từng chương.
-  - `episodes/`: video tập.
-  - `storyboards/`: bảng ảnh các cảnh.
-  - `reports/`: báo cáo lỗi.
+### Bước 2: Chạy thử Pilot (`--max-scenes N`)
+Nên chạy thử 3 cảnh đầu trước để kiểm tra hình ảnh `donghua_3d`, giọng đọc VieNeu và nhép miệng chỉ trong vài phút:
+```bash
+bash run.sh run nghich_luu_quang_am --chapters 1 --max-scenes 3
+```
+Chế độ pilot sẽ:
+- Chỉ đạo diễn, tạo giọng, vẽ ảnh, làm chuyển động và dựng video cho **3 cảnh đầu tiên**;
+- Xuất file **`output/chapters/Chuong_0001_pilot.mp4`** (kèm storyboard/báo cáo `_pilot`) và **tự upload lên `AI_Video_Studio/<Tên truyện>/chapters/`**;
+- **KHÔNG** ghép tập và **KHÔNG** đánh dấu `.done` (lần chạy full sau sẽ tận dụng lại cache 3 cảnh này).
 
-**Chế độ phim làm gì:**
-- **Mọi cảnh đều chuyển động.** Cảnh ~10 giây được phủ bằng 2–3 clip Wan nối tiếp (clip sau bắt đầu từ khung cuối của clip trước). Mỗi clip diễn một **nhịp hành động** do đạo diễn viết.
-- **Nhép miệng:** cảnh nhân vật nói thoại khi đang một mình trong khung hình dùng Wan 2.2 S2V. Audio đưa vào chỉ giữ phần thoại, phần dẫn truyện bị tắt tiếng.
-- **Ảnh mô tả đúng sự kiện:** đồ vật trong chương, tương tác giữa nhân vật, góc máy đa dạng.
-- **Giới hạn:** bộ mã hóa âm thanh của S2V được huấn luyện bằng tiếng Anh, nên khẩu hình với tiếng Việt khớp nhịp nhưng không khớp chính xác từng âm.
+### Bước 3: Chạy full toàn bộ chương
+```bash
+nohup bash run.sh run nghich_luu_quang_am --stop-pod > /root/run.log 2>&1 &
+tail -f /root/run.log
+```
+
+### Giọng đọc VieNeu-TTS v3 Turbo & tùy chọn CLI
+- Mặc định `tts.backend: vieneu`, `tts.voice_mode: per_character`, narrator **`Ngọc Huyền`** (48 kHz).
+- Trước khi tạo giọng, `SceneDirector.attribute_audio_chunks` gắn `kind` (`narration`/`dialogue`/`inner_thought`/`system`) và `speaker_id` cho từng chunk.
+- Ở chế độ **`per_character`**, `VoiceCaster` tự chọn preset **thật** từ VieNeu phù hợp `(giới tính, độ tuổi, vai trò)` cho nhân vật `main`/`support` và khóa cố định vào `bible/characters.json` (nhân vật `minor` và dẫn truyện luôn dùng **Ngọc Huyền**; không bao giờ cấp **Ngọc Huyền** cho nhân vật).
+- Xem danh sách preset thật đang có trên pod: `bash run.sh voices`.
+- Đổi giọng cho một nhân vật cụ thể: thêm `voice.overrides` trong `series.yaml` (ví dụ `keduyen: "Hải Đăng"`).
+- Chạy chỉ 1 giọng narrator Ngọc Huyền: thêm `--voice-mode single`.
+- Dùng lại OmniVoice dự phòng: thêm `--tts-backend omnivoice` (giọng clone đặt qua `bash run.sh voice <du_an> giong.wav`).
+
+### Hình ảnh 3D Donghua & chuyển động
+- Bộ truyện mới mặc định `art_style: donghua_3d` (PBR, da sứ, hán phục thêu, trâm ngọc pha lê). Muốn dùng phong cách khác (ví dụ `anime_cn`), sửa `art_style` trong `series.yaml`.
+- Mỗi cảnh gửi tối đa **3 ảnh tham chiếu theo thứ tự**: (1) khuôn mặt nhân vật chính, (2) trang phục chương hiện tại, (3) bối cảnh địa điểm; đạo cụ quan trọng quản lý qua `bible/props.json`.
+- **Nhép miệng S2V:** cảnh nhân vật nói thoại một mình trong khung hình dùng Wan 2.2 S2V với track audio **tách riêng đúng `speaker_id` đó (16 kHz)** — tắt tiếng dẫn truyện và nhân vật khác.
+- **Tùy chọn continuity cho motion:** bật `--reanchor` (neo lại ảnh gốc cho mọi subclip I2V) hoặc `--continuation` (nối tiếp FLF2V cho các cảnh đánh dấu `continuation: true` trong `overrides.yaml`).
+- **`--stop-pod`:** đẩy `_state/` lần cuối trong khối `finally` rồi tắt pod qua RunPod API / `runpodctl`.
 
 ## 6b. Xem tool đang làm gì (trong lúc chạy)
 
@@ -187,33 +225,23 @@ nvidia-smi                                                                   # G
 - Ngưỡng và giá trị sửa trong `settings.yaml > quality` và `motion.auto`.
 - Muốn cố định: `quality.auto: false`, `motion.model: wan22_14b`.
 
-## 8. Tắt pod rồi bật lại
+## 8. Tắt pod / chuyển pod mới / chuyển tài khoản RunPod
 
-1. **Pods** → chọn pod → **Start**. Nếu hết máy: Deploy pod mới, gắn **cùng volume `ai_video_studio`** (volume Global dùng được ở mọi vùng).
-2. Jupyter → Terminal:
+Nhờ cơ chế **Container-disk-only + Drive `_state/`**, bạn **không cần mang theo volume** khi đổi pod hay đổi tài khoản RunPod:
+1. Deploy pod mới (Container Disk ≥ 250 GB), cung cấp `rclone.conf` (hoặc đặt biến môi trường `RCLONE_CONF_B64`).
+2. Chạy bootstrap & kéo state về:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/SonNPXSE183201/Video_Studio/main/pod/bootstrap.sh | bash
-   cd /root/AI_Video_Studio && nohup bash run.sh run <du_an> --stop-pod > /workspace/run.log 2>&1 &
+   cd /root/AI_Video_Studio
+   bash run.sh sync "Nghịch Lưu Quang Âm" pull --chapters-folder input_chapters
+   nohup bash run.sh run nghich_luu_quang_am --stop-pod > /root/run.log 2>&1 &
    ```
-   - Lệnh đầu mất 10–20 phút: cài lại Python/ComfyUI rồi chép model từ volume sang ổ nhanh.
-   - Lệnh sau tự làm tiếp từ chỗ dừng và bỏ qua chương đã `.done`.
-   - Gộp thành một lệnh: `curl ... | AUTO_RUN=1 PROJECT=<du_an> bash`.
+   - Lệnh `run` tự động `pull_state`, tiếp tục từ các chương chưa `.done`, giữ nguyên toàn bộ Story Bible (nhân vật, ngoại hình, trang phục, đạo cụ, tóm tắt liên chương, giọng đã khóa) và ảnh mẫu `refs/`.
+   - Gộp cài đặt + tự chạy: `curl ... | AUTO_RUN=1 PROJECT=<du_an> bash`.
 
-| Còn (volume `/workspace`) | Mất khi Stop (bootstrap tạo lại) |
+| Lưu bền vững trên Google Drive (`AI_Video_Studio/<Tên truyện>/_state/`) | Mất khi Stop pod (tự tạo lại nhanh) |
 |---|---|
-| Model AI, `rclone.conf`, dự án (chương, bible, ảnh mẫu, cache, `.done`) | Code `/root/AI_Video_Studio`, Python, ComfyUI, Ollama, bản chép model trên ổ nhanh |
-
-## 9. Chuyển sang tài khoản RunPod khác
-
-Volume **không chuyển được giữa các tài khoản**.
-1. Trên tài khoản mới, làm lại mục 3–4 (tải lại model, 40–60 phút).
-2. Mang dự án cũ sang:
-   - Trên pod cũ: `cd /workspace && tar -czf du_an.tgz video_studio_projects`.
-   - Tải file về máy (chuột phải → Download trong Jupyter), rồi kéo vào `/workspace` của pod mới.
-   - Trên pod mới: `tar -xzf du_an.tgz -C /workspace`.
-
-   Giữ dự án cũ để dùng lại Story Bible, ảnh mẫu nhân vật và cache.
-3. Kéo `rclone.conf` vào `/workspace`.
+| `series.yaml`, `overrides.yaml`, `bible/*` (nhân vật + khóa giọng, địa điểm, đạo cụ, glossary, tóm tắt), `refs/*`, `episodes.json`, `ch*/.done`, `ch*/scenes.json` | `/root/AI_Video_Studio`, `/opt/ai-video-studio-runtime` (Python, ComfyUI, Ollama, VieNeu venv, model AI), file trung gian `images/motion/audio/render` |
 
 ## 10. Chi phí và số đo thực tế
 

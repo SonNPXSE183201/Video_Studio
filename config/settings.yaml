@@ -7,6 +7,10 @@
 paths:
   projects_dir: "projects"
 
+# --- Mặc định cho bộ truyện mới ---
+series:
+  default_art_style: "donghua_3d"  # phong cách vẽ mặc định (giữ anime_cn, 3d_donghua, cinematic_realistic, ink_painting)
+
 # --- Tự nâng chất lượng theo cấu hình pod ---
 # Tool đo VRAM/RAM của pod khi chạy rồi áp mức cao nhất đáp ứng được (các mức xếp từ thấp lên cao).
 # "set" ghi đè các giá trị bên dưới theo đường dẫn a.b.c. Model Ollama của mức được chọn sẽ được
@@ -39,8 +43,10 @@ quality:
 # --- LLM đạo diễn + model thị giác kiểm tra ảnh (chạy local trong Ollama) ---
 ollama:
   host: "http://127.0.0.1:11434"
-  model: "qwen2.5:14b"          # VRAM >= 24GB có thể dùng "qwen2.5:32b" để hiểu truyện tốt hơn
-  vision_model: "qwen2.5vl:7b"  # dùng cho QA ảnh và chọn ảnh casting
+  model: "qwen2.5:14b"          # có thể đổi sang model mạnh hơn, vd: qwen3.5:35b-a3b hoặc qwen2.5:32b
+  vision_model: "qwen2.5vl:7b"  # đặt null nếu dùng model native multimodal (dùng chung với model)
+  fallback_model: "qwen2.5:14b"
+  fallback_vision_model: "qwen2.5vl:7b"
   temperature: 0.2
   timeout_seconds: 300
   retries: 2
@@ -50,6 +56,7 @@ director:
   analysis_chapters: 3          # số chương đầu dùng để nhận diện thể loại/thời đại
   analysis_sample_chars: 6000
   character_scan_chars: 9000    # cửa sổ quét Story Bible
+  chapter_summary_path: null    # mặc định: <project>/bible/chapter_summaries.json
   scene_target_chars: 170       # ~10-11 giây lời đọc mỗi cảnh: cắt cảnh nhiều hơn như phim
   scene_max_chars: 280
   batch_size: 6                 # số cảnh mỗi lần gọi LLM
@@ -58,8 +65,27 @@ director:
   auto_era: true                # truyện đô thị nhắc nhiều năm thuộc thập kỷ khác -> tự đổi preset chương đó
                                 # (bị tắt khi series.yaml có genre_by_chapter)
 
-# --- Giọng đọc OmniVoice ---
+# --- Giọng đọc (VieNeu-TTS v3 Turbo mặc định; OmniVoice dự phòng) ---
 tts:
+  backend: "vieneu"             # "vieneu" (mặc định, Apache-2.0, 48 kHz) | "omnivoice" (dự phòng)
+  voice_mode: "per_character"   # "per_character" (khóa giọng từng nhân vật chính/phụ quan trọng) | "single" (chỉ Ngọc Huyền)
+  narrator_voice: "Ngọc Huyền"  # luôn dùng cho narrator & nhân vật minor; không cấp cho nhân vật
+  accent_pool: "north_first"    # "north_first" | "all_regions"
+  vieneu:
+    venv_path: "/opt/vieneu-venv"  # venv cô lập do pod/setup_vieneu.sh tạo
+    mode: "v3turbo"
+    device_backend: "auto"      # "auto" | "pytorch" | "onnx"
+    backbone_repo: null         # null = base pnnbao-ump/VieNeu-TTS-v3-Turbo
+    precision: null             # tùy chọn cho CPU ONNX ("int8")
+    sample_rate: 48000
+    batch_size: 32
+    temperature: 0.8
+    top_k: 25
+    top_p: 0.95
+    repetition_penalty: 1.2
+    max_new_frames: 300
+    level_db: -20               # cân độ to giữa các giọng nhân vật (null để tắt)
+  # --- Tham số fallback OmniVoice (dùng khi tts.backend == "omnivoice") ---
   model_id: "k2-fsa/OmniVoice"  # có thể thử bản fine-tune tiếng Việt: termanteus/omnivoice-vietnamese
   sample_rate: 24000
   speed: 1.0
@@ -85,7 +111,8 @@ tts:
 asr:
   enabled: true
   model_id: "vinai/PhoWhisper-large"
-  max_cer: 0.15                 # tỷ lệ sai ký tự tối đa (tên riêng Hán Việt làm CER cao hơn thực tế)
+  batch_size: 8                 # dùng cho ASRChecker.transcribe_batch()
+  max_cer: 0.15                 # tỷ lệ sai ký tự tối đa (tên riêng Hán Việt trong bible/glossary được bỏ qua)
   max_attempts: 3
   cps_min: 7                    # ký tự/giây: thấp hơn = kéo dài/lặp, cao hơn = nuốt chữ
   cps_max: 28
@@ -171,6 +198,11 @@ motion:
   max_clips_per_scene: 4
   max_slowdown: 1.2             # clip được kéo chậm tối đa 1.2 lần trước khi cần thêm clip
   lipsync: true                 # nhép miệng bằng S2V (cần INSTALL_S2V=1)
+  continuity:
+    enabled: false
+    first_last_frame: false
+    reanchor_each_clip: false
+    first_last_node: "WanFirstLastFrameToVideo"
   timeout_seconds: 1500
   frames: 81
   fps: 16
@@ -260,17 +292,27 @@ episodes:
 upload:
   enabled: true
   remote: "gdrive"              # tên remote trong rclone.conf
-  # Thư mục gốc trên Drive theo ID (link drive.google.com/drive/folders/<ID>).
-  # Mỗi bộ truyện tự có thư mục con mang tên truyện: <Tên truyện>/ (video tập),
-  # <Tên truyện>/review/ (storyboard, báo cáo), <Tên truyện>/chapters/ (nếu upload_chapters).
-  root_folder_id: "1Y8HB6uJQXZDYvssRodvvNqzCrzMqsgP7"
-  remote_dest: "gdrive:AI_Video_Studio_Output"   # chỉ dùng khi root_folder_id để trống
+  # Thư mục gốc "Dự án truyện" trên Drive theo ID (link drive.google.com/drive/folders/<ID>).
+  # Mỗi bộ truyện nằm trong thư mục `AI_Video_Studio/<Tên truyện>/`:
+  #   AI_Video_Studio/<Tên truyện>/           (video tập)
+  #   AI_Video_Studio/<Tên truyện>/chapters/  (video chương / pilot)
+  #   AI_Video_Studio/<Tên truyện>/review/    (storyboard, báo cáo)
+  #   AI_Video_Studio/<Tên truyện>/_state/    (trạng thái bền vững: bible, refs, .done, summaries)
+  root_folder_id: "1zhjUmFAQ8lqrx_0pgXdAG_45G7kssl7i"
+  base_folder: "AI_Video_Studio"
+  remote_dest: "gdrive:AI_Video_Studio"   # chỉ dùng khi root_folder_id để trống
   config_path: "rclone.conf"
-  upload_chapters: false        # true: upload cả video từng chương
+  state_sync: true              # tự đồng bộ trạng thái bền vững (<series>/_state/) với Google Drive
+  state_subfolder: "_state"     # thư mục con lưu state trên Drive
+  chapters_folder: ""           # tùy chọn: thư mục chương đầu vào trên Drive (vd: "input_chapters" hoặc "gdrive:...")
+  chapters_folder_id: ""        # tùy chọn: Drive folder ID chứa file chương .txt đầu vào
+  transfers: 8                  # số luồng rclone copy song song khi sync state/chapters
+  upload_chapters: false        # true: upload cả video từng chương (chế độ pilot luôn upload)
   upload_storyboards: true      # upload storyboard + báo cáo để duyệt từ xa
   delete_local_episode: true    # xóa video tập trên pod sau khi upload thành công
   cleanup_after_upload: true    # tập đã lên Drive: các chương của tập được đánh dấu .done, xóa ảnh/clip/audio/video
                                 # trung gian (~1 GB/chương) và lần chạy sau tự bỏ qua (làm lại: --force done)
 
 runpod:
-  stop_pod_when_done: false     # true: tự tắt pod khi chạy xong (cần runpodctl)
+  stop_pod_when_done: false     # true: tự tắt pod khi chạy xong (cần runpodctl / RUNPOD_API_KEY)
+  min_disk_free_gb: 60          # cảnh báo khi ổ container còn ít hơn ngưỡng này (GB)

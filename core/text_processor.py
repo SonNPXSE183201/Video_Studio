@@ -49,7 +49,10 @@ def clean_paragraphs(raw_text: str) -> List[str]:
     paragraphs: List[str] = []
     for line in text.split("\n"):
         stripped = line.strip()
-        if not stripped or stripped in {"***", "* * *", "---"}:
+        if stripped in {"***", "* * *", "---"}:
+            paragraphs.append("__SCENE_BREAK__")
+            continue
+        if not stripped:
             continue
         if re.match(r"^(NGUYÊN TÁC|Thời gian|Tác giả|Nguồn|Converter|Editor)\s*:", stripped, re.IGNORECASE):
             continue
@@ -127,7 +130,44 @@ def end_pause_kind(text: str) -> str:
 
 
 def is_dialogue(paragraph: str) -> bool:
-    return paragraph.lstrip().startswith(QUOTE_OPENERS) or paragraph.rstrip().endswith(("”", '"'))
+    return (paragraph.lstrip().startswith(QUOTE_OPENERS) or paragraph.rstrip().endswith(("”", '"'))
+            or bool(re.search(r"\b(?:nói|đáp|hỏi|quát|thốt|lên tiếng)\s*:", paragraph, re.I)))
+
+
+ATTRIBUTION_PREFIX_RE = re.compile(
+    r"^\s*([^,:]{1,48}?)\s+(?:nói|đáp|hỏi|quát|thốt|lên tiếng|lạnh giọng nói|cười nói)\s*:\s*",
+    re.IGNORECASE,
+)
+ATTRIBUTION_SUFFIX_RE = re.compile(
+    r"(?:[.!?…\"”’»]*)\s*([^,:]{1,48}?)\s+(?:nói|đáp|hỏi|quát|thốt|cười nói)\s*[:：]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _speech_metadata(text: str) -> Dict[str, Any]:
+    speaker = None
+    cleaned = text.strip()
+    match = ATTRIBUTION_PREFIX_RE.match(cleaned)
+    if match:
+        speaker = match.group(1).strip()
+        cleaned = cleaned[match.end():].strip()
+    else:
+        match = ATTRIBUTION_SUFFIX_RE.search(cleaned)
+        if match and len(match.group(1).split()) <= 5:
+            speaker = match.group(1).strip()
+            cleaned = cleaned[:match.start()].rstrip(" ,:—-")
+    lowered = text.casefold()
+    if re.search(r"[【\[].{0,50}(?:hệ thống|ký chủ|đinh!).{0,80}[】\]]", text, re.I):
+        kind = "system"
+    elif re.search(r"(thầm nghĩ|trong lòng|ý nghĩ|tự nhủ|nghĩ thầm)", lowered) or text.lstrip().startswith(("‘", "'")):
+        kind = "inner_thought"
+    elif is_dialogue(text):
+        kind = "dialogue"
+    else:
+        kind = "narration"
+    # Remove attribution labels from spoken/display text but preserve quotation marks.
+    return {"display": cleaned, "tts_source": cleaned,
+            "kind": kind, "speaker_name": speaker, "speaker_id": None}
 
 
 def build_chunks(
@@ -142,8 +182,12 @@ def build_chunks(
     pause_table.update(pauses or {})
     chunks: List[Dict[str, Any]] = []
     dialogue_flags = [is_dialogue(p) for p in paragraphs]
+    pending_scene_break = False
 
     for p_index, paragraph in enumerate(paragraphs):
+        if paragraph == "__SCENE_BREAK__":
+            pending_scene_break = True
+            continue
         is_title = p_index == 0 and bool(TITLE_RE.match(paragraph))
         pieces: List[str] = []
         for sentence in split_sentences(paragraph):
@@ -163,7 +207,9 @@ def build_chunks(
 
         para_chunks: List[Dict[str, Any]] = []
         for piece in merged:
-            tts_text = normalize_for_tts(piece, glossary)
+            speech = _speech_metadata(piece)
+            display_text = speech["display"]
+            tts_text = normalize_for_tts(speech["tts_source"], glossary)
             if end_pause_kind(piece) == "comma":
                 # Giữ ngữ điệu lửng khi câu còn tiếp ở chunk sau.
                 tts_text = re.sub(r"[.,;:]$", "", tts_text) + ","
@@ -179,13 +225,20 @@ def build_chunks(
                 {
                     "id": len(chunks) + len(para_chunks),
                     "para": p_index,
-                    "display": piece,
+                    "display": display_text,
                     "tts": tts_text,
                     "pause_after_ms": pause_table[end_pause_kind(piece)],
                     "is_title": is_title,
                     "dialogue": dialogue_flags[p_index],
+                    "kind": speech["kind"],
+                    "speaker_name": speech["speaker_name"],
+                    "speaker_id": speech["speaker_id"],
+                    "scene_break_before": bool(re.search(r"\b(?:vài ngày sau|ba ngày sau|nửa nén hương sau|lúc này|cùng lúc đó|sáng hôm sau)\b", piece, re.I)),
                 }
             )
+            if pending_scene_break and para_chunks:
+                para_chunks[0]["scene_break_before"] = True
+                pending_scene_break = False
 
         if para_chunks:
             last = para_chunks[-1]

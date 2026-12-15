@@ -26,3 +26,6 @@ assets/fonts/*.otf
 # Hệ điều hành
 .DS_Store
 Thumbs.db
+
+research_notes/
+reports/

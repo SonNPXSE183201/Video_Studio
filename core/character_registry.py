@@ -5,6 +5,8 @@ import re
 import unicodedata
 from typing import Any, Dict, List, Optional
 
+from core.utils import log
+
 
 class CharacterRegistry:
     """Persistent character bible populated from the story, not from Python rules."""
@@ -32,6 +34,11 @@ class CharacterRegistry:
     POPULATION_TOKENS = {
         "solo", "1man", "1woman", "1girl", "1boy", "2men", "2women",
         "single male focus", "single female focus", "single person",
+    }
+    GENERIC_ALIASES = {
+        "trưởng lão", "đệ tử", "lão giả", "hộ vệ", "nam tử", "nữ tử", "cô gái",
+        "thanh niên", "người đàn ông", "người phụ nữ", "sư tôn", "sư phụ", "đồ nhi",
+        "thiếu chủ", "chưởng môn", "tông chủ", "ký chủ",
     }
 
     @classmethod
@@ -66,9 +73,13 @@ class CharacterRegistry:
             data.setdefault("ten_chuan", char_id)
             data.setdefault("vai_tro", "phụ")
             data.setdefault("gioi_tinh", "unknown")
+            data.setdefault("age_group", self._normalise_age(data.get("age_group") or data.get("tuoi_en")))
+            data.setdefault("role", self._normalise_role(data.get("role") or data.get("vai_tro")))
+            data.setdefault("voice_id", data.get("voice"))
             data.setdefault("ten_goi_khac", [])
             data.setdefault("ngoai_hinh_en", "")
             data.setdefault("trang_phuc_theo_giai_doan", {})
+            data.setdefault("outfit_states", [])
             data.setdefault("anh_tham_chieu", "")
             data.setdefault("seed", self._stable_seed(char_id))
             data.setdefault("first_seen_chapter", None)
@@ -78,6 +89,30 @@ class CharacterRegistry:
             data["trang_phuc_theo_giai_doan"] = {
                 k: self.clean_visual(v) for k, v in (data.get("trang_phuc_theo_giai_doan") or {}).items()
             }
+            if not data["outfit_states"]:
+                for key, value in data["trang_phuc_theo_giai_doan"].items():
+                    match = re.search(r"(\d+)\s*-\s*(\d+)", key)
+                    if match:
+                        data["outfit_states"].append({"description_en": value, "valid_from_ch": int(match.group(1)),
+                            "valid_to_ch": int(match.group(2)), "ref_image_path": ""})
+            data["outfit_states"] = [s for s in data.get("outfit_states", []) if isinstance(s, dict)]
+
+    @staticmethod
+    def _normalise_age(value: Any) -> str:
+        text = str(value or "").casefold()
+        if any(x in text for x in ("child", "trẻ", "nhi đồng")): return "child"
+        if any(x in text for x in ("teen", "thiếu niên")): return "teen"
+        if any(x in text for x in ("young", "thanh niên", "early 20")): return "young"
+        if any(x in text for x in ("elder", "old", "già", "lão")): return "elder"
+        if any(x in text for x in ("adult", "middle-aged", "trung niên")): return "adult"
+        return "unknown"
+
+    @staticmethod
+    def _normalise_role(value: Any) -> str:
+        text = str(value or "").casefold()
+        if text in {"main", "chính", "chủ", "protagonist"} or "main" in text: return "main"
+        if text in {"support", "supporting", "phụ", "hỗ trợ"} or "support" in text: return "support"
+        return "minor"
 
     def save(self) -> None:
         os.makedirs(os.path.dirname(self.filepath) or ".", exist_ok=True)
@@ -101,7 +136,8 @@ class CharacterRegistry:
                 # Keeping them in the bible helps the LLM, but deterministic fallback
                 # must not bind every future person with that description to one ID.
                 looks_unique = any(c.isupper() or c.isdigit() for c in str(alias))
-                if normalised and looks_unique and normalised not in self.alias_map:
+                generic = normalised in self.GENERIC_ALIASES
+                if normalised and looks_unique and not generic and normalised not in self.alias_map:
                     self.alias_map[normalised] = char_id
 
     def resolve_character(self, value: Any) -> Optional[str]:
@@ -147,16 +183,25 @@ class CharacterRegistry:
             self.characters[char_id] = {
                 "ten_chuan": name,
                 "vai_tro": str(profile.get("role") or "phụ"),
+                "role": self._normalise_role(profile.get("role")),
                 "gioi_tinh": str(profile.get("gender") or "unknown").lower(),
+                "age_group": self._normalise_age(profile.get("age_group") or profile.get("age_en")),
+                "voice_id": profile.get("voice_id") or profile.get("voice"),
                 "ten_goi_khac": [],
                 "ngoai_hinh_en": "",
                 "trang_phuc_theo_giai_doan": {},
+                "outfit_states": [],
                 "anh_tham_chieu": "",
                 "seed": self._stable_seed(char_id),
                 "first_seen_chapter": chapter_num,
                 "last_seen_chapter": chapter_num,
                 "mentions": 0,
             }
+        elif self._normalise(name) != self._normalise(self.characters[char_id].get("ten_chuan", "")):
+            self.characters[char_id].setdefault("alias_merge_log", []).append(
+                {"chapter": chapter_num, "alias": name, "canonical_id": char_id}
+            )
+            log(f"Merged alias '{name}' into {char_id} in chapter {chapter_num}.", "Bible")
 
         record = self.characters[char_id]
         record["mentions"] = int(record.get("mentions", 0)) + 1
@@ -184,18 +229,25 @@ class CharacterRegistry:
             record["gioi_tinh"] = gender
 
         role = str(profile.get("role") or "").strip()
-        if role and record.get("vai_tro", "phụ") == "phụ":
-            record["vai_tro"] = role
+        if role:
+            normalized_role = self._normalise_role(role)
+            if record.get("role", "minor") == "minor" or normalized_role == "main":
+                record["vai_tro"] = role
+                record["role"] = normalized_role
 
         age = str(profile.get("age_en") or "").strip()
         if age and not record.get("tuoi_en"):
             record["tuoi_en"] = age
+        age_group = self._normalise_age(profile.get("age_group") or age)
+        if age_group != "unknown" and record.get("age_group", "unknown") == "unknown":
+            record["age_group"] = age_group
+        voice = profile.get("voice_id") or profile.get("voice")
+        if voice and not record.get("voice_id"):
+            record["voice_id"] = str(voice)
 
         outfit = self.clean_visual(profile.get("outfit_en") or "")
         if outfit:
-            record.setdefault("trang_phuc_theo_giai_doan", {})[
-                f"ch{chapter_num}-{chapter_num}"
-            ] = outfit
+            self._upsert_outfit(record, outfit, chapter_num, profile)
 
         source_description = str(profile.get("description_source") or "").strip()
         if source_description:
@@ -223,8 +275,34 @@ class CharacterRegistry:
                 result.append(char_id)
         return result
 
+    @staticmethod
+    def _upsert_outfit(record: Dict[str, Any], description: str, chapter: int, profile: Dict[str, Any]) -> None:
+        states = record.setdefault("outfit_states", [])
+        active = [s for s in states if int(s.get("valid_from_ch", 1)) <= chapter
+                  and (s.get("valid_to_ch") is None or int(s["valid_to_ch"]) >= chapter)]
+        if active and active[-1].get("description_en") == description:
+            return
+        if active and profile.get("outfit_changed") is False:
+            return
+        for state in active:
+            if int(state.get("valid_from_ch", 1)) < chapter:
+                state["valid_to_ch"] = chapter - 1
+        states.append({
+            "outfit_id": str(profile.get("outfit_id") or f"{chapter}-{len(states) + 1}"),
+            "description_en": description, "valid_from_ch": chapter,
+            "valid_to_ch": profile.get("valid_to_ch"),
+            "reason_vi": str(profile.get("outfit_reason_vi") or ""),
+            "ref_image_path": str(profile.get("outfit_reference") or profile.get("ref_image_path") or ""),
+        })
+        record.setdefault("trang_phuc_theo_giai_doan", {})[f"ch{chapter}-{chapter}"] = description
+
     def get_outfit(self, char_id: str, chapter_num: int) -> str:
         """Trang phục của chương này; nếu chưa có thì lấy chương gần nhất trước đó."""
+        states = self.characters.get(char_id, {}).get("outfit_states", [])
+        valid = [s for s in states if int(s.get("valid_from_ch", 1)) <= chapter_num
+                 and (s.get("valid_to_ch") is None or int(s["valid_to_ch"]) >= chapter_num)]
+        if valid:
+            return str(valid[-1].get("description_en", ""))
         best_outfit, best_start, default_outfit = "", -1, ""
         for range_str, value in self.characters.get(char_id, {}).get("trang_phuc_theo_giai_doan", {}).items():
             match = re.search(r"(\d+)\s*-\s*(\d+)", range_str)
@@ -278,6 +356,48 @@ class CharacterRegistry:
             return "male"
         return "unknown"
 
+    def get_voice(self, char_id: str) -> Optional[str]:
+        value = self.characters.get(char_id, {}).get("voice_id") or self.characters.get(char_id, {}).get("voice")
+        return str(value) if value else None
+
+    def set_voice(self, char_id: str, voice_id: str) -> None:
+        if char_id in self.characters:
+            self.characters[char_id]["voice_id"] = voice_id
+
+    def get_age_group(self, char_id: str) -> str:
+        value = self.characters.get(char_id, {}).get("age_group", "unknown")
+        return value if value in {"child", "teen", "young", "adult", "elder"} else "unknown"
+
+    def get_role(self, char_id: str) -> str:
+        value = self.characters.get(char_id, {}).get("role")
+        return value if value in {"main", "support", "minor"} else self._normalise_role(self.characters.get(char_id, {}).get("vai_tro"))
+
+    def get_outfit_reference(self, char_id: str, chapter: int) -> Optional[str]:
+        states = self.characters.get(char_id, {}).get("outfit_states", [])
+        valid = [s for s in states if int(s.get("valid_from_ch", 1)) <= chapter
+                 and (s.get("valid_to_ch") is None or int(s["valid_to_ch"]) >= chapter)]
+        path = str(valid[-1].get("ref_image_path", "")) if valid else ""
+        if not path:
+            return None
+        if not os.path.isabs(path):
+            root = os.path.dirname(os.path.dirname(os.path.abspath(self.filepath)))
+            candidate = os.path.join(root, path)
+            if os.path.exists(candidate):
+                return candidate
+        return path if os.path.exists(path) else None
+
+    def set_outfit_reference(self, char_id: str, chapter: int, path: str) -> None:
+        if char_id not in self.characters:
+            return
+        states = self.characters[char_id].setdefault("outfit_states", [])
+        valid = [s for s in states if int(s.get("valid_from_ch", 1)) <= chapter
+                 and (s.get("valid_to_ch") is None or int(s["valid_to_ch"]) >= chapter)]
+        if valid:
+            valid[-1]["ref_image_path"] = path
+        else:
+            states.append({"outfit_id": f"{chapter}-reference", "description_en": self.get_outfit(char_id, chapter),
+                           "valid_from_ch": chapter, "valid_to_ch": None, "ref_image_path": path})
+
     def get_seed(self, char_id: str) -> int:
         data = self.characters.get(char_id, {})
         try:
@@ -298,7 +418,7 @@ class CharacterRegistry:
                 return candidate
         return ref if os.path.exists(ref) else None
 
-    def build_llm_context(self, max_characters: int = 100, only_ids: Optional[List[str]] = None) -> str:
+    def build_llm_context(self, max_characters: Optional[int] = None, only_ids: Optional[List[str]] = None) -> str:
         items = self.characters.items()
         if only_ids is not None:
             wanted = set(only_ids)
@@ -310,7 +430,9 @@ class CharacterRegistry:
                 -(item[1].get("last_seen_chapter") or 0),
                 item[1].get("ten_chuan", ""),
             ),
-        )[:max_characters]
+        )
+        if max_characters is not None:
+            ordered = ordered[:max_characters]
         lines = []
         for char_id, data in ordered:
             aliases = ", ".join(data.get("ten_goi_khac", [])) or "none"

@@ -1,27 +1,106 @@
 #!/usr/bin/env bash
 # Cài đặt AI Video Studio trên RunPod.
-# Chạy từ bất kỳ thư mục nào:
-#   bash /workspace/AI_Video_Studio/pod/setup_pod.sh
+# Hỗ trợ cả hai chế độ:
+#   1. Container-disk-only (~250 GB, không gắn network volume): mọi thứ đặt trên ổ container
+#      (/root/AI_Video_Studio, /opt/ai-video-studio-runtime), tải model song song nhanh bằng
+#      hf_transfer, trạng thái bền vững đồng bộ Google Drive qua rclone (<series>/_state/).
+#   2. Có gắn persistent volume tại /workspace: tận dụng volume làm cache như trước.
 #
-# Dữ liệu lớn được lưu trong /workspace/ai-video-studio-runtime. Script có thể
-# chạy lại nhiều lần; file đã tải đúng kích thước sẽ được giữ nguyên.
+# Chạy từ bất kỳ thư mục nào:
+#   bash /root/AI_Video_Studio/pod/setup_pod.sh
+#
+# Script có thể chạy lại nhiều lần; file/model đã có đúng kích thước sẽ được bỏ qua.
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
-trap 'echo "[LỖI] Dừng tại dòng ${LINENO}. Xem log trong ${LOG_DIR:-/workspace}." >&2' ERR
+trap 'echo "[LỖI] Dừng tại dòng ${LINENO}. Xem log trong ${LOG_DIR:-/opt/ai-video-studio-runtime/logs}." >&2' ERR
+
+SETUP_START_TS="$(date +%s)"
+STEP_NAMES=()
+STEP_SECS=()
+CURRENT_STEP_NAME=""
+CURRENT_STEP_TS=0
+
+format_elapsed() {
+  local secs="${1:-0}"
+  local h=$((secs / 3600))
+  local m=$(((secs % 3600) / 60))
+  local s=$((secs % 60))
+  if (( h > 0 )); then
+    printf '%d:%02d:%02d' "${h}" "${m}" "${s}"
+  else
+    printf '%02d:%02d' "${m}" "${s}"
+  fi
+}
+
+log() { printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+
+step_start() {
+  if [[ -n "${CURRENT_STEP_NAME}" ]]; then
+    step_end
+  fi
+  CURRENT_STEP_NAME="$1"
+  CURRENT_STEP_TS="$(date +%s)"
+  log "$1"
+}
+
+step_end() {
+  if [[ -n "${CURRENT_STEP_NAME}" ]]; then
+    local now elapsed
+    now="$(date +%s)"
+    elapsed=$((now - CURRENT_STEP_TS))
+    STEP_NAMES+=("${CURRENT_STEP_NAME}")
+    STEP_SECS+=("${elapsed}")
+    echo "[XONG] ${CURRENT_STEP_NAME} ($(format_elapsed "${elapsed}"))"
+    CURRENT_STEP_NAME=""
+  fi
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-/workspace}"
-RUNTIME_DIR="${AI_STUDIO_HOME:-${WORKSPACE_ROOT}/ai-video-studio-runtime}"
 LOCAL_RUNTIME_DIR="${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}"
+USE_VOLUME_CACHE="${USE_VOLUME_CACHE:-auto}"   # auto | 1 | 0
+
+detect_persistent_volume() {
+  if [[ "${USE_VOLUME_CACHE}" == "0" ]]; then
+    return 1
+  fi
+  if [[ "${USE_VOLUME_CACHE}" == "1" ]]; then
+    mkdir -p "${WORKSPACE_ROOT}" 2>/dev/null || return 1
+    return 0
+  fi
+  [[ -d "${WORKSPACE_ROOT}" ]] || return 1
+  if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "${WORKSPACE_ROOT}" 2>/dev/null; then
+    return 0
+  fi
+  local ws_dev root_dev
+  ws_dev="$(stat -c '%d' "${WORKSPACE_ROOT}" 2>/dev/null || true)"
+  root_dev="$(stat -c '%d' / 2>/dev/null || true)"
+  [[ -n "${ws_dev}" && -n "${root_dev}" && "${ws_dev}" != "${root_dev}" ]]
+}
+
+if detect_persistent_volume; then
+  HAS_VOLUME=1
+  STORAGE_MODE="Volume cache (${WORKSPACE_ROOT})"
+  RUNTIME_DIR="${AI_STUDIO_HOME:-${WORKSPACE_ROOT}/ai-video-studio-runtime}"
+else
+  HAS_VOLUME=0
+  STORAGE_MODE="Container disk only (${LOCAL_RUNTIME_DIR})"
+  RUNTIME_DIR="${AI_STUDIO_HOME:-${LOCAL_RUNTIME_DIR}}"
+fi
 
 VENV_ROOT="${LOCAL_RUNTIME_DIR}/venvs"
 STUDIO_VENV="${VENV_ROOT}/studio"
 COMFY_VENV="${VENV_ROOT}/comfy"
 COMFY_DIR="${LOCAL_RUNTIME_DIR}/ComfyUI"
-COMFY_MODELS="${RUNTIME_DIR}/models/comfyui"
+LOCAL_COMFY_MODELS="${LOCAL_RUNTIME_DIR}/models/comfyui"
+if (( HAS_VOLUME == 1 )); then
+  COMFY_MODELS="${RUNTIME_DIR}/models/comfyui"
+else
+  COMFY_MODELS="${LOCAL_COMFY_MODELS}"
+fi
 OLLAMA_HOME="${LOCAL_RUNTIME_DIR}/ollama"
 OLLAMA_MODELS="${LOCAL_RUNTIME_DIR}/models/ollama"
 OLLAMA_ARCHIVE="${RUNTIME_DIR}/models/ollama-cache.tar"
@@ -33,15 +112,16 @@ HF_ARCHIVE="${PERSISTENT_CACHE_ROOT}/huggingface-cache.tar"
 HF_ARCHIVE_MARKER="${PERSISTENT_CACHE_ROOT}/huggingface-cache.model"
 LOG_DIR="${RUNTIME_DIR}/logs"
 RUN_DIR="${LOCAL_RUNTIME_DIR}/run"
-DOWNLOAD_DIR="${RUNTIME_DIR}/downloads"
-CONFIG_DIR="${RUNTIME_DIR}/config"
+DOWNLOAD_DIR="${LOCAL_RUNTIME_DIR}/downloads"
+CONFIG_DIR="${LOCAL_RUNTIME_DIR}/config"
 
+export PROJECT_DIR
 export AI_STUDIO_HOME="${RUNTIME_DIR}"
+export AI_STUDIO_LOCAL_HOME="${LOCAL_RUNTIME_DIR}"
 export HF_HOME="${CACHE_ROOT}/huggingface"
 export HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
 export TRANSFORMERS_CACHE="${HF_HOME}/transformers"
 export TORCH_HOME="${CACHE_ROOT}/torch"
-# Global Volume không hỗ trợ đầy đủ file attributes nên không dùng làm pip cache.
 export PIP_NO_CACHE_DIR=1
 export UV_CACHE_DIR="${CACHE_ROOT}/uv"
 export OLLAMA_MODELS
@@ -57,13 +137,29 @@ INSTALL_S2V="${INSTALL_S2V:-1}"                   # Wan 2.2 S2V 14B nhép miện
 INSTALL_WAN5B="${INSTALL_WAN5B:-1}"               # Wan 2.2 5B (~10 GB): tự dùng trên pod yếu
 PRELOAD_TTS_MODEL="${PRELOAD_TTS_MODEL:-1}"
 UPDATE_COMFYUI="${UPDATE_COMFYUI:-0}"
+HF_DOWNLOAD_WORKERS="${HF_DOWNLOAD_WORKERS:-4}"
+DISK_WARN_GB="${DISK_WARN_GB:-60}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"
 
-mkdir -p "${VENV_ROOT}" "${COMFY_MODELS}" "${OLLAMA_MODELS}" "${CACHE_ROOT}" \
-  "${PERSISTENT_CACHE_ROOT}" \
-  "${LOG_DIR}" "${RUN_DIR}" "${DOWNLOAD_DIR}" "${CONFIG_DIR}"
+mkdir -p "${VENV_ROOT}" "${COMFY_MODELS}" "${LOCAL_COMFY_MODELS}" "${OLLAMA_MODELS}" \
+  "${CACHE_ROOT}" "${PERSISTENT_CACHE_ROOT}" "${LOG_DIR}" "${RUN_DIR}" \
+  "${DOWNLOAD_DIR}" "${CONFIG_DIR}"
 
-log() { printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+container_disk_free_gb() {
+  df --output=avail -BG "${LOCAL_RUNTIME_DIR}" 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
+}
+
+check_container_disk() {
+  local free_gb
+  free_gb="$(container_disk_free_gb)"
+  echo "[INFO] Chế độ lưu trữ: ${STORAGE_MODE}"
+  echo "[INFO] Ổ đĩa container còn trống: ${free_gb} GB"
+  if (( free_gb > 0 && free_gb < DISK_WARN_GB )); then
+    echo "[CẢNH BÁO] Ổ đĩa container chỉ còn ${free_gb} GB trống (< ${DISK_WARN_GB} GB)! Khuyến nghị >= 250 GB." >&2
+  fi
+}
+
+check_container_disk
 
 wait_for_url() {
   local url="$1" name="$2" attempts="${3:-90}"
@@ -102,12 +198,128 @@ download_file() {
   mv -f "${target}.part" "${target}"
 }
 
-# Model tùy chọn: tải lỗi chỉ cảnh báo, tool sẽ tự dùng phương án dự phòng.
-download_optional() {
-  if ! download_file "$@"; then
-    echo "[CẢNH BÁO] Không tải được $(basename "$2"); tool sẽ dùng workflow dự phòng." >&2
-    rm -f "$2.part"
-  fi
+# Tải song song danh sách model Hugging Face (dùng hf_transfer nếu có, dự phòng curl).
+# Mỗi dòng stdin dạng: repo_id|filename|target_path|min_bytes
+download_hf_batch() {
+  local batch_label="$1"
+  local payload
+  payload="$(cat)"
+  [[ -n "${payload//[$' \t\r\n']/}" ]] || return 0
+
+  "${STUDIO_VENV}/bin/python" - "${batch_label}" "${HF_DOWNLOAD_WORKERS}" "${DOWNLOAD_DIR}" <<PY
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+label = sys.argv[1]
+workers = max(1, int(sys.argv[2]))
+staging_root = os.path.join(sys.argv[3], "hf_staging")
+os.makedirs(staging_root, exist_ok=True)
+
+use_hf_transfer = os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1"
+try:
+    from huggingface_hub import hf_hub_download
+except ImportError:
+    hf_hub_download = None
+
+items = []
+for raw in """${payload}""".splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    parts = line.split("|")
+    if len(parts) != 4:
+        continue
+    items.append((parts[0].strip(), parts[1].strip(), parts[2].strip(), int(parts[3].strip())))
+
+if not items:
+    raise SystemExit(0)
+
+print(
+    f"[INFO] {label}: {len(items)} file, {workers} luồng song song"
+    + (" (hf_transfer bật)" if use_hf_transfer else " (huggingface_hub/curl)"),
+    flush=True,
+)
+
+def fetch_one(item):
+    repo_id, filename, target, min_bytes = item
+    name = os.path.basename(target)
+    if os.path.isfile(target) and os.path.getsize(target) >= min_bytes:
+        mib = os.path.getsize(target) // (1024 * 1024)
+        print(f"[BỎ QUA] {name} đã có ({mib} MiB).", flush=True)
+        return ("skip", name, 0, 0.0)
+
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    t0 = time.monotonic()
+    print(f"[TẢI] {name} ({repo_id})", flush=True)
+
+    # Ưu tiên huggingface_hub + hf_transfer vào thư mục tạm (không nhân đôi cache trong HF_HOME).
+    if hf_hub_download is not None:
+        stage_dir = tempfile.mkdtemp(prefix="hf_", dir=staging_root)
+        try:
+            downloaded = hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_dir=stage_dir,
+            )
+            size = os.path.getsize(downloaded) if os.path.exists(downloaded) else 0
+            if size >= min_bytes:
+                part = target + ".part"
+                shutil.move(downloaded, part)
+                os.replace(part, target)
+                dt = time.monotonic() - t0
+                mib = size / (1024 * 1024)
+                speed = mib / max(dt, 0.1)
+                print(f"[OK] {name} ({mib:.0f} MiB trong {dt:.1f}s, {speed:.0f} MiB/s)", flush=True)
+                return ("ok", name, size, dt)
+            print(f"[CẢNH BÁO] {name} tải qua HF chưa đủ kích thước ({size} < {min_bytes}), thử curl...", flush=True)
+        except Exception as exc:
+            print(f"[CẢNH BÁO] HF tải {name} lỗi ({exc}), chuyển sang curl...", flush=True)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    # Dự phòng curl có resume.
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+    part = target + ".part"
+    res = subprocess.run(
+        ["curl", "-fL", "--retry", "8", "--retry-delay", "5", "--continue-at", "-", "--output", part, url],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    size = os.path.getsize(part) if os.path.isfile(part) else 0
+    if res.returncode == 0 and size >= min_bytes:
+        os.replace(part, target)
+        dt = time.monotonic() - t0
+        mib = size / (1024 * 1024)
+        print(f"[OK] {name} qua curl ({mib:.0f} MiB trong {dt:.1f}s)", flush=True)
+        return ("ok", name, size, dt)
+    if os.path.exists(part):
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    print(f"[CẢNH BÁO] Không tải được {name}; tool sẽ dùng workflow dự phòng.", file=sys.stderr, flush=True)
+    return ("fail", name, 0, time.monotonic() - t0)
+
+t_batch = time.monotonic()
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    results = list(pool.map(fetch_one, items))
+
+ok_n = sum(1 for r in results if r[0] == "ok")
+skip_n = sum(1 for r in results if r[0] == "skip")
+fail_n = sum(1 for r in results if r[0] == "fail")
+total_mib = sum(r[2] for r in results) / (1024 * 1024)
+print(
+    f"[TÓM TẮT] {label}: tải {ok_n} ({total_mib:.0f} MiB), bỏ qua {skip_n}, lỗi {fail_n} "
+    f"trong {time.monotonic() - t_batch:.1f}s",
+    flush=True,
+)
+PY
 }
 
 create_venv() {
@@ -134,8 +346,11 @@ directory_has_files() {
 
 restore_archive() {
   local archive="$1" destination="$2" label="$3"
+  if (( HAS_VOLUME == 0 )); then
+    return 0
+  fi
   if [[ -s "${archive}" ]] && ! directory_has_files "${destination}"; then
-    log "Khôi phục ${label} từ persistent storage"
+    log "Khôi phục ${label} từ volume cache"
     mkdir -p "${destination}"
     tar -xf "${archive}" -C "${destination}"
   fi
@@ -143,21 +358,45 @@ restore_archive() {
 
 save_archive() {
   local source="$1" archive="$2" label="$3"
-  log "Lưu ${label} vào persistent storage"
+  if (( HAS_VOLUME == 0 )); then
+    return 0
+  fi
+  log "Lưu ${label} vào volume cache"
+  mkdir -p "$(dirname "${archive}")"
   tar -cf "${archive}.part" -C "${source}" .
   mv -f "${archive}.part" "${archive}"
 }
 
-log "1/8 - Cài gói hệ thống"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends \
-  ca-certificates curl ffmpeg git libsndfile1 python3-pip python3-venv \
-  rclone unzip wget zstd fontconfig fonts-noto-core fonts-dejavu-core
+# ==============================================================================
+step_start "1/8 - Cài gói hệ thống"
+need_apt=0
+for bin in curl ffmpeg git rclone unzip wget zstd fc-match; do
+  if ! command -v "${bin}" >/dev/null 2>&1; then
+    need_apt=1
+    break
+  fi
+done
+if (( need_apt == 0 )) && [[ ! -d /usr/share/fonts/truetype/noto ]]; then
+  need_apt=1
+fi
+if (( need_apt == 1 )); then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  apt-get install -y --no-install-recommends \
+    ca-certificates curl ffmpeg git libsndfile1 python3-pip python3-venv \
+    rclone unzip wget zstd fontconfig fonts-noto-core fonts-dejavu-core
+else
+  echo "[BỎ QUA] Các gói hệ thống đã có đủ."
+fi
+step_end
 
-log "2/8 - Tạo môi trường Python trên container disk"
+# ==============================================================================
+step_start "2/8 - Tạo môi trường Python trên container disk"
 # Ubuntu 24.04 (PEP 668) chặn pip vào Python hệ thống -> thử lại với --break-system-packages.
-python3 -m pip install --upgrade virtualenv || \n  python3 -m pip install --break-system-packages --upgrade virtualenv
+if ! python3 -m virtualenv --version >/dev/null 2>&1; then
+  python3 -m pip install --upgrade virtualenv || \
+    python3 -m pip install --break-system-packages --upgrade virtualenv
+fi
 create_venv "${STUDIO_VENV}"
 create_venv "${COMFY_VENV}"
 
@@ -165,10 +404,22 @@ create_venv "${COMFY_VENV}"
 "${STUDIO_VENV}/bin/python" -m pip install \
   accelerate huggingface_hub omnivoice sentencepiece soundfile transformers
 
+# Cài hf_transfer (tùy chọn) để tải model Hugging Face tốc độ cao trên RunPod.
+if ! "${STUDIO_VENV}/bin/python" -c 'import hf_transfer' >/dev/null 2>&1; then
+  "${STUDIO_VENV}/bin/python" -m pip install hf_transfer || \
+    echo "[INFO] Không cài được hf_transfer; dùng tải chuẩn của huggingface_hub."
+fi
+if "${STUDIO_VENV}/bin/python" -c 'import hf_transfer' >/dev/null 2>&1; then
+  export HF_HUB_ENABLE_HF_TRANSFER=1
+  echo "[OK] Đã bật HF_HUB_ENABLE_HF_TRANSFER=1"
+else
+  export HF_HUB_ENABLE_HF_TRANSFER=0
+fi
+
 # Tận dụng PyTorch/CUDA có sẵn trong RunPod PyTorch Template. Nếu template không
-# có PyTorch CUDA, chỉ khi đó mới tải wheel CUDA vào hai venv trong /workspace.
+# có PyTorch CUDA, chỉ khi đó mới tải wheel CUDA vào hai venv.
 if ! python3 -c 'import torch; assert torch.cuda.is_available()' >/dev/null 2>&1; then
-  log "Không thấy PyTorch CUDA của template; cài wheel CUDA vào /workspace"
+  log "Không thấy PyTorch CUDA của template; cài wheel CUDA"
   "${STUDIO_VENV}/bin/python" -m pip install torch torchvision torchaudio --index-url "${TORCH_INDEX_URL}"
   "${COMFY_VENV}/bin/python" -m pip install torch torchvision torchaudio --index-url "${TORCH_INDEX_URL}"
 fi
@@ -179,8 +430,10 @@ if not torch.cuda.is_available():
     raise SystemExit("PyTorch không nhận GPU CUDA. Hãy dùng RunPod PyTorch Template phù hợp.")
 print(f"[OK] PyTorch {torch.__version__}; GPU: {torch.cuda.get_device_name(0)}")
 PY
+step_end
 
-log "3/8 - Cài Ollama trên container disk, lưu archive model trong /workspace"
+# ==============================================================================
+step_start "3/8 - Cài Ollama và tải model LLM/VLM"
 if [[ ! -x "${OLLAMA_HOME}/bin/ollama" ]]; then
   case "$(uname -m)" in
     x86_64) ollama_arch="amd64" ;;
@@ -193,21 +446,23 @@ if [[ ! -x "${OLLAMA_HOME}/bin/ollama" ]]; then
     "${ollama_archive}" 50000000
   mkdir -p "${OLLAMA_HOME}"
   tar --zstd -xf "${ollama_archive}" -C "${OLLAMA_HOME}"
+  rm -f "${ollama_archive}"
+else
+  echo "[BỎ QUA] Ollama đã cài tại ${OLLAMA_HOME}."
 fi
 "${OLLAMA_HOME}/bin/ollama" --version
 
-# Ollama cần chmod/rename kiểu POSIX nên chạy model từ container disk. Bản nén
-# một-file trên /workspace dùng để khôi phục nhanh sau Stop/Start Pod.
-restore_archive "${OLLAMA_ARCHIVE}" "${OLLAMA_MODELS}" "Ollama model"
-if ! directory_has_files "${OLLAMA_MODELS}" && \
-   [[ -d "${LEGACY_OLLAMA_MODELS}" ]] && directory_has_files "${LEGACY_OLLAMA_MODELS}"; then
-  log "Khôi phục lần tải Ollama dở trước đó từ /workspace"
-  cp -r "${LEGACY_OLLAMA_MODELS}/." "${OLLAMA_MODELS}/"
-  chmod -R u+rwX "${OLLAMA_MODELS}"
+if (( HAS_VOLUME == 1 )); then
+  restore_archive "${OLLAMA_ARCHIVE}" "${OLLAMA_MODELS}" "Ollama model"
+  if ! directory_has_files "${OLLAMA_MODELS}" && \
+     [[ -d "${LEGACY_OLLAMA_MODELS}" ]] && directory_has_files "${LEGACY_OLLAMA_MODELS}"; then
+    log "Khôi phục lần tải Ollama dở trước đó từ volume"
+    cp -r "${LEGACY_OLLAMA_MODELS}/." "${OLLAMA_MODELS}/"
+    chmod -R u+rwX "${OLLAMA_MODELS}"
+  fi
 fi
 
-# Luôn khởi động lại tiến trình do setup quản lý để chắc chắn nó dùng model
-# local, không dùng đường dẫn Global Volume từ phiên bản setup cũ.
+# Luôn khởi động lại tiến trình do setup quản lý để chắc chắn dùng model local.
 if [[ -s "${RUN_DIR}/ollama.pid" ]]; then
   old_ollama_pid="$(cat "${RUN_DIR}/ollama.pid" 2>/dev/null || true)"
   if [[ "${old_ollama_pid}" =~ ^[0-9]+$ ]] && kill -0 "${old_ollama_pid}" 2>/dev/null; then
@@ -237,7 +492,8 @@ with open(sys.argv[1], encoding="utf-8") as f:
 try:
     from core.hardware import detect, ollama_models_wanted, pick_quality
     hw = detect()
-    print(f"[INFO] Pod {hw.get('gpu')} {hw.get('vram_gb')} GB VRAM, RAM {hw.get('ram_gb')} GB -> mức '{pick_quality(cfg, hw)[0]}'", file=sys.stderr)
+    print(f"[INFO] Pod {hw.get('gpu')} {hw.get('vram_gb')} GB VRAM, RAM {hw.get('ram_gb')} GB, "
+          f"Disk trống {hw.get('disk_free_gb')} GB -> mức '{pick_quality(cfg, hw)[0]}'", file=sys.stderr)
     for name in ollama_models_wanted(cfg, hw):
         print(name)
 except Exception as exc:
@@ -256,18 +512,24 @@ for model_name in "${OLLAMA_WANTED[@]}"; do
     echo "[BỎ QUA] Ollama model ${model_name} đã có."
   fi
 done
-OLLAMA_MARKER_VALUE="$(printf '%s,' "${OLLAMA_WANTED[@]}")"
-if [[ ! -s "${OLLAMA_ARCHIVE}" ]] || \
-   [[ "$(cat "${OLLAMA_ARCHIVE_MARKER}" 2>/dev/null || true)" != "${OLLAMA_MARKER_VALUE}" ]]; then
-  save_archive "${OLLAMA_MODELS}" "${OLLAMA_ARCHIVE}" "Ollama models ${OLLAMA_MARKER_VALUE}"
-  printf '%s\n' "${OLLAMA_MARKER_VALUE}" >"${OLLAMA_ARCHIVE_MARKER}"
+if (( HAS_VOLUME == 1 )); then
+  OLLAMA_MARKER_VALUE="$(printf '%s,' "${OLLAMA_WANTED[@]}")"
+  if [[ ! -s "${OLLAMA_ARCHIVE}" ]] || \
+     [[ "$(cat "${OLLAMA_ARCHIVE_MARKER}" 2>/dev/null || true)" != "${OLLAMA_MARKER_VALUE}" ]]; then
+    save_archive "${OLLAMA_MODELS}" "${OLLAMA_ARCHIVE}" "Ollama models ${OLLAMA_MARKER_VALUE}"
+    printf '%s\n' "${OLLAMA_MARKER_VALUE}" >"${OLLAMA_ARCHIVE_MARKER}"
+  fi
 fi
+step_end
 
-log "4/8 - Cài ComfyUI trong /workspace"
+# ==============================================================================
+step_start "4/8 - Cài ComfyUI trên container disk"
 if [[ ! -d "${COMFY_DIR}/.git" ]]; then
   git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "${COMFY_DIR}"
 elif [[ "${UPDATE_COMFYUI}" == "1" ]]; then
   git -C "${COMFY_DIR}" pull --ff-only
+else
+  echo "[BỎ QUA] ComfyUI đã có tại ${COMFY_DIR}."
 fi
 "${COMFY_VENV}/bin/python" -m pip install -r "${COMFY_DIR}/requirements.txt"
 
@@ -282,7 +544,6 @@ ok = tuple(map(int, parts[:2])) >= (2, 7)
 if ok and torch.cuda.is_available():
     major, minor = torch.cuda.get_device_capability(0)
     arch = f"sm_{major}{minor}"
-    # Kernel sm_X.y chạy được trên GPU X.z (z >= y), ví dụ sm_100 chạy trên B300 (sm_103).
     compatible = False
     for a in torch.cuda.get_arch_list():
         digits = "".join(ch for ch in a.split("_", 1)[-1] if ch.isdigit())
@@ -302,7 +563,7 @@ fi
 "${COMFY_VENV}/bin/python" - <<'PY'
 import torch, comfy_kitchen
 assert torch.cuda.is_available(), "ComfyUI PyTorch không nhận CUDA"
-(torch.ones(4, device="cuda") * 2).sum().item()   # bắt lỗi "no kernel image" sớm
+(torch.ones(4, device="cuda") * 2).sum().item()
 free, total = torch.cuda.mem_get_info()
 print(f"[OK] ComfyUI PyTorch {torch.__version__}; GPU {torch.cuda.get_device_name(0)} "
       f"{total / 2**30:.0f} GB; comfy-kitchen import thành công")
@@ -310,9 +571,6 @@ if total < 30 * 2**30:
     print("[INFO] GPU < 30 GB: giữ ollama.model qwen2.5:14b và motion.model wan22_5b")
 PY
 
-# Dùng chung PyTorch CUDA mới của ComfyUI cho pipeline chính để tránh nhân đôi
-# nhiều GB wheel CUDA. Các package nghiệp vụ (OmniVoice, transformers, pydub...)
-# vẫn nằm trong studio venv và được ghép vào bằng PYTHONPATH.
 STUDIO_SITE_PACKAGES="$("${STUDIO_VENV}/bin/python" - <<'PY'
 import site
 print(site.getsitepackages()[0])
@@ -328,127 +586,142 @@ print(
     "OmniVoice import thành công"
 )
 PY
+step_end
 
-cat >"${CONFIG_DIR}/extra_model_paths.yaml" <<EOF
-ai_video_studio:
-  base_path: ${COMFY_MODELS}
-  checkpoints: checkpoints
-  diffusion_models: diffusion_models
-  text_encoders: text_encoders
-  vae: vae
-  clip_vision: clip_vision
-  audio_encoders: audio_encoders
-  loras: loras
-EOF
-
-log "5/8 - Tải model tạo ảnh"
-HF="https://huggingface.co"
+# ==============================================================================
+step_start "5/8 - Tải song song model tạo ảnh"
+IMAGE_BATCH=""
 if [[ "${INSTALL_SDXL}" == "1" ]]; then
-  download_optional "${HF}/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors" \
-    "${COMFY_MODELS}/checkpoints/sd_xl_base_1.0.safetensors" 5000000000
-  download_optional "${HF}/goofyai/3d_render_style_xl/resolve/main/3d_render_style_xl.safetensors" \
-    "${COMFY_MODELS}/loras/3d_render_style_xl.safetensors" 80000000
+  IMAGE_BATCH+=$'stabilityai/stable-diffusion-xl-base-1.0|sd_xl_base_1.0.safetensors|'"${COMFY_MODELS}/checkpoints/sd_xl_base_1.0.safetensors|5000000000"$'\n'
+  IMAGE_BATCH+=$'goofyai/3d_render_style_xl|3d_render_style_xl.safetensors|'"${COMFY_MODELS}/loras/3d_render_style_xl.safetensors|80000000"$'\n'
 fi
 if [[ "${INSTALL_QWEN_IMAGE}" == "1" || "${INSTALL_QWEN_EDIT}" == "1" ]]; then
-  download_optional "${HF}/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors" \
-    "${COMFY_MODELS}/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors" 7000000000
-  download_optional "${HF}/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/vae/qwen_image_vae.safetensors" \
-    "${COMFY_MODELS}/vae/qwen_image_vae.safetensors" 200000000
+  IMAGE_BATCH+=$'Comfy-Org/Qwen-Image_ComfyUI|split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors|'"${COMFY_MODELS}/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors|7000000000"$'\n'
+  IMAGE_BATCH+=$'Comfy-Org/Qwen-Image_ComfyUI|split_files/vae/qwen_image_vae.safetensors|'"${COMFY_MODELS}/vae/qwen_image_vae.safetensors|200000000"$'\n'
 fi
 if [[ "${INSTALL_QWEN_IMAGE}" == "1" ]]; then
-  download_optional "${HF}/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors" \
-    "${COMFY_MODELS}/diffusion_models/qwen_image_fp8_e4m3fn.safetensors" 15000000000
-  download_optional "${HF}/lightx2v/Qwen-Image-Lightning/resolve/main/Qwen-Image-Lightning-8steps-V1.0.safetensors" \
-    "${COMFY_MODELS}/loras/Qwen-Image-Lightning-8steps-V1.0.safetensors" 500000000
+  IMAGE_BATCH+=$'Comfy-Org/Qwen-Image_ComfyUI|split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors|'"${COMFY_MODELS}/diffusion_models/qwen_image_fp8_e4m3fn.safetensors|15000000000"$'\n'
+  IMAGE_BATCH+=$'lightx2v/Qwen-Image-Lightning|Qwen-Image-Lightning-8steps-V1.0.safetensors|'"${COMFY_MODELS}/loras/Qwen-Image-Lightning-8steps-V1.0.safetensors|500000000"$'\n'
 fi
 if [[ "${INSTALL_QWEN_EDIT}" == "1" ]]; then
-  download_optional "${HF}/Comfy-Org/Qwen-Image-Edit_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors" \
-    "${COMFY_MODELS}/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors" 15000000000
-  # LoRA Lightning 8 bước cho Edit-2509: đo trên RTX PRO 4500, 20 bước CFG 2.5 mất ~130 s/ảnh.
-  download_optional "${HF}/lightx2v/Qwen-Image-Lightning/resolve/main/Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors"     "${COMFY_MODELS}/loras/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors" 300000000
+  IMAGE_BATCH+=$'Comfy-Org/Qwen-Image-Edit_ComfyUI|split_files/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors|'"${COMFY_MODELS}/diffusion_models/qwen_image_edit_2509_fp8_e4m3fn.safetensors|15000000000"$'\n'
+  IMAGE_BATCH+=$'lightx2v/Qwen-Image-Lightning|Qwen-Image-Edit-2509/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors|'"${COMFY_MODELS}/loras/Qwen-Image-Edit-2509-Lightning-8steps-V1.0-bf16.safetensors|300000000"$'\n'
 fi
+printf '%s' "${IMAGE_BATCH}" | download_hf_batch "Model tạo ảnh"
+step_end
 
+# ==============================================================================
+step_start "6/8 - Tải song song model Wan 2.2 tạo animation"
 if [[ "${INSTALL_VIDEO_MODELS}" == "1" ]]; then
-  log "6/8 - Tải model Wan 2.2 tạo animation"
-  WAN22="${HF}/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files"
-  download_optional "${HF}/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors" \
-    "${COMFY_MODELS}/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors" 5000000000
+  VIDEO_BATCH=""
+  VIDEO_BATCH+=$'Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors|'"${COMFY_MODELS}/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors|5000000000"$'\n'
   if [[ "${INSTALL_WAN5B}" == "1" ]]; then
-    download_optional "${WAN22}/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors" \
-      "${COMFY_MODELS}/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors" 8000000000
-    download_optional "${WAN22}/vae/wan2.2_vae.safetensors" \
-      "${COMFY_MODELS}/vae/wan2.2_vae.safetensors" 1000000000
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors|'"${COMFY_MODELS}/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors|8000000000"$'\n'
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/vae/wan2.2_vae.safetensors|'"${COMFY_MODELS}/vae/wan2.2_vae.safetensors|1000000000"$'\n'
   fi
   if [[ "${INSTALL_WAN14B}" == "1" || "${INSTALL_S2V}" == "1" ]]; then
-    download_optional "${HF}/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors" \
-      "${COMFY_MODELS}/vae/wan_2.1_vae.safetensors" 200000000
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.1_ComfyUI_repackaged|split_files/vae/wan_2.1_vae.safetensors|'"${COMFY_MODELS}/vae/wan_2.1_vae.safetensors|200000000"$'\n'
   fi
   if [[ "${INSTALL_S2V}" == "1" ]]; then
-    # Theo template chính thức video_wan2_2_14B_s2v của ComfyUI.
-    download_optional "${WAN22}/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors" \
-      "${COMFY_MODELS}/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors" 10000000000
-    download_optional "${WAN22}/audio_encoders/wav2vec2_large_english_fp16.safetensors" \
-      "${COMFY_MODELS}/audio_encoders/wav2vec2_large_english_fp16.safetensors" 300000000
-    download_optional "${WAN22}/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors" \
-      "${COMFY_MODELS}/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors" 100000000
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors|'"${COMFY_MODELS}/diffusion_models/wan2.2_s2v_14B_fp8_scaled.safetensors|10000000000"$'\n'
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors|'"${COMFY_MODELS}/audio_encoders/wav2vec2_large_english_fp16.safetensors|300000000"$'\n'
+    VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors|'"${COMFY_MODELS}/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors|100000000"$'\n'
   fi
   if [[ "${INSTALL_WAN14B}" == "1" ]]; then
     for f in wan2.2_i2v_high_noise_14B_fp8_scaled wan2.2_i2v_low_noise_14B_fp8_scaled; do
-      download_optional "${WAN22}/diffusion_models/${f}.safetensors" \
-        "${COMFY_MODELS}/diffusion_models/${f}.safetensors" 10000000000
+      VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/diffusion_models/'"${f}.safetensors|${COMFY_MODELS}/diffusion_models/${f}.safetensors|10000000000"$'\n'
     done
     for f in wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise; do
-      download_optional "${WAN22}/loras/${f}.safetensors" "${COMFY_MODELS}/loras/${f}.safetensors" 100000000
+      VIDEO_BATCH+=$'Comfy-Org/Wan_2.2_ComfyUI_Repackaged|split_files/loras/'"${f}.safetensors|${COMFY_MODELS}/loras/${f}.safetensors|100000000"$'\n'
     done
   fi
+  printf '%s' "${VIDEO_BATCH}" | download_hf_batch "Model Wan 2.2"
 else
-  log "6/8 - Bỏ qua model video (INSTALL_VIDEO_MODELS=0)"
+  echo "[BỎ QUA] Model video (INSTALL_VIDEO_MODELS=0)."
 fi
+step_end
 
-log "7/8 - Chuẩn bị cache TTS và rclone"
+# ==============================================================================
+step_start "7/8 - Chuẩn bị TTS, VieNeu-TTS, rclone và thư mục dự án"
 if [[ "${PRELOAD_TTS_MODEL}" == "1" ]]; then
   TTS_MODEL="$("${STUDIO_VENV}/bin/python" - "${PROJECT_DIR}/config/settings.yaml" <<'PY'
 import sys, yaml
 with open(sys.argv[1], encoding="utf-8") as f:
     cfg = yaml.safe_load(f)
-models = [cfg["tts"]["model_id"]]
+models = []
+tts_id = (cfg.get("tts") or {}).get("model_id")
+if tts_id:
+    models.append(tts_id)
 if cfg.get("asr", {}).get("enabled", True):
-    models.append(cfg["asr"].get("model_id", "vinai/PhoWhisper-large"))
+    asr_id = cfg["asr"].get("model_id", "vinai/PhoWhisper-large")
+    if asr_id and asr_id not in models:
+        models.append(asr_id)
 print(",".join(models))
 PY
 )"
   restore_archive "${HF_ARCHIVE}" "${HF_HOME}" "Hugging Face/TTS cache"
-  "${STUDIO_VENV}/bin/python" - "${TTS_MODEL}" <<'PY'
+  if [[ -n "${TTS_MODEL}" ]]; then
+    "${STUDIO_VENV}/bin/python" - "${TTS_MODEL}" "${HF_DOWNLOAD_WORKERS}" <<'PY'
+import concurrent.futures
 import sys
 from huggingface_hub import snapshot_download
-for repo in sys.argv[1].split(","):
-    print(f"Đang chuẩn bị model {repo}...")
+
+repos = [r.strip() for r in sys.argv[1].split(",") if r.strip()]
+workers = max(1, min(len(repos), int(sys.argv[2])))
+
+def dl(repo):
+    print(f"Đang chuẩn bị model {repo}...", flush=True)
     try:
         snapshot_download(repo_id=repo)
+        print(f"[OK] Sẵn sàng model {repo}", flush=True)
     except Exception as exc:
-        print(f"[CẢNH BÁO] Không tải được {repo}: {exc}")
+        print(f"[CẢNH BÁO] Không tải được {repo}: {exc}", flush=True)
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    list(pool.map(dl, repos))
 PY
-  if [[ ! -s "${HF_ARCHIVE}" ]] || \
-     [[ "$(cat "${HF_ARCHIVE_MARKER}" 2>/dev/null || true)" != "${TTS_MODEL}" ]]; then
-    save_archive "${HF_HOME}" "${HF_ARCHIVE}" "TTS model ${TTS_MODEL}"
-    printf '%s\n' "${TTS_MODEL}" >"${HF_ARCHIVE_MARKER}"
+    if (( HAS_VOLUME == 1 )); then
+      if [[ ! -s "${HF_ARCHIVE}" ]] || \
+         [[ "$(cat "${HF_ARCHIVE_MARKER}" 2>/dev/null || true)" != "${TTS_MODEL}" ]]; then
+        save_archive "${HF_HOME}" "${HF_ARCHIVE}" "TTS model ${TTS_MODEL}"
+        printf '%s\n' "${TTS_MODEL}" >"${HF_ARCHIVE_MARKER}"
+      fi
+    fi
   fi
 fi
 
-# rclone.conf: ưu tiên thư mục tool, sau đó /workspace/rclone.conf (giữ qua các lần Stop).
-for rclone_src in "${PROJECT_DIR}/rclone.conf" "${WORKSPACE_ROOT}/rclone.conf"; do
+# Gọi pod/setup_vieneu.sh nếu có (Workstream B - VieNeu-TTS v3 Turbo trong venv riêng).
+if [[ -f "${SCRIPT_DIR}/setup_vieneu.sh" ]]; then
+  log "Chạy pod/setup_vieneu.sh (VieNeu-TTS)"
+  STUDIO_VENV="${STUDIO_VENV}" COMFY_VENV="${COMFY_VENV}" \
+    bash "${SCRIPT_DIR}/setup_vieneu.sh" || \
+    echo "[CẢNH BÁO] pod/setup_vieneu.sh gặp lỗi; tool sẽ dùng TTS dự phòng." >&2
+fi
+
+# rclone.conf: ưu tiên thư mục tool, sau đó /root/.config/rclone/rclone.conf và /workspace/rclone.conf.
+for rclone_src in \
+  "${PROJECT_DIR}/rclone.conf" \
+  "/root/.config/rclone/rclone.conf" \
+  "${WORKSPACE_ROOT}/rclone.conf"; do
   if [[ -f "${rclone_src}" ]]; then
     mkdir -p /root/.config/rclone
-    install -m 600 "${rclone_src}" /root/.config/rclone/rclone.conf
-    [[ -f "${PROJECT_DIR}/rclone.conf" ]] || cp "${rclone_src}" "${PROJECT_DIR}/rclone.conf" 2>/dev/null || true
+    if [[ "${rclone_src}" != "/root/.config/rclone/rclone.conf" ]]; then
+      install -m 600 "${rclone_src}" /root/.config/rclone/rclone.conf
+    fi
+    if [[ "${rclone_src}" != "${PROJECT_DIR}/rclone.conf" && ! -f "${PROJECT_DIR}/rclone.conf" ]]; then
+      cp "${rclone_src}" "${PROJECT_DIR}/rclone.conf" 2>/dev/null || true
+      chmod 600 "${PROJECT_DIR}/rclone.conf" 2>/dev/null || true
+    fi
     echo "[OK] Dùng rclone.conf từ ${rclone_src}"
     break
   fi
 done
 
-# Code đặt ngoài /workspace (volume Global không cho chmod nên git clone vào đó lỗi):
-# dữ liệu dự án vẫn phải nằm trên volume để không mất khi Stop pod.
-if [[ "${PROJECT_DIR}" != "${WORKSPACE_ROOT}"/* ]]; then
+# Thư mục dự án:
+# - Có volume tại /workspace: liên kết projects/ -> /workspace/video_studio_projects để giữ qua Stop.
+# - Chỉ có container disk: giữ projects/ trực tiếp trên container disk (${PROJECT_DIR}/projects),
+#   trạng thái bền vững được đồng bộ với Google Drive qua push_state/pull_state.
+if (( HAS_VOLUME == 1 )) && [[ "${PROJECT_DIR}" != "${WORKSPACE_ROOT}"/* ]]; then
   DATA_PROJECTS="${WORKSPACE_ROOT}/video_studio_projects"
   mkdir -p "${DATA_PROJECTS}"
   if [[ ! -L "${PROJECT_DIR}/projects" ]]; then
@@ -459,14 +732,23 @@ if [[ "${PROJECT_DIR}" != "${WORKSPACE_ROOT}"/* ]]; then
     ln -s "${DATA_PROJECTS}" "${PROJECT_DIR}/projects"
   fi
   echo "[OK] Dự án lưu trên volume: ${DATA_PROJECTS} (liên kết tại ${PROJECT_DIR}/projects)"
+else
+  mkdir -p "${PROJECT_DIR}/projects"
+  echo "[OK] Dự án lưu trên container disk: ${PROJECT_DIR}/projects (đồng bộ trạng thái qua Google Drive)"
 fi
 
-cat >"${RUNTIME_DIR}/env.sh" <<EOF
+# Ghi env.sh lên cả local runtime (luôn tồn tại) và RUNTIME_DIR (nếu dùng volume).
+write_env_sh() {
+  local target="$1"
+  mkdir -p "$(dirname "${target}")"
+  cat >"${target}" <<EOF
 export AI_STUDIO_HOME="${RUNTIME_DIR}"
 export AI_STUDIO_LOCAL_HOME="${LOCAL_RUNTIME_DIR}"
+export AI_STUDIO_HAS_VOLUME="${HAS_VOLUME}"
 export HF_HOME="${HF_HOME}"
 export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE}"
 export TRANSFORMERS_CACHE="${TRANSFORMERS_CACHE}"
+export HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-0}"
 export TORCH_HOME="${TORCH_HOME}"
 export PIP_NO_CACHE_DIR=1
 export UV_CACHE_DIR="${UV_CACHE_DIR}"
@@ -477,21 +759,21 @@ export PYTHONPATH="${STUDIO_SITE_PACKAGES}:\${PYTHONPATH:-}"
 export AI_STUDIO_PYTHON="${COMFY_VENV}/bin/python"
 export COMFYUI_DIR="${COMFY_DIR}"
 EOF
+}
+write_env_sh "${LOCAL_RUNTIME_DIR}/env.sh"
+if [[ "${RUNTIME_DIR}" != "${LOCAL_RUNTIME_DIR}" ]]; then
+  write_env_sh "${RUNTIME_DIR}/env.sh"
+fi
 
-# Ổ container đọc nhanh hơn volume rất nhiều (đo trên volume Global: ~170 MB/s so với ~5 GB/s).
-# Model nạp lại nhiều lần mỗi chương (Qwen-Image <-> Qwen-Image-Edit <-> Wan), nên chép các model
-# hay dùng sang ổ container nếu đủ chỗ; phần còn lại dùng symlink tới volume.
-# Tắt: LOCAL_MODEL_CACHE=0. Container disk khuyến nghị 150 GB để chép được toàn bộ.
+# Nếu dùng volume, chép model hay dùng sang ổ container để nạp nhanh hơn (như trước).
+# Nếu chỉ dùng container disk, COMFY_MODELS đã nằm sẵn tại LOCAL_COMFY_MODELS -> không cần chép!
 MODEL_BASE="${COMFY_MODELS}"
-LOCAL_COMFY_MODELS="${LOCAL_RUNTIME_DIR}/models/comfyui"
-if [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]]; then
-  log "Chép model hay dùng sang ổ container (đọc nhanh hơn volume)"
+if (( HAS_VOLUME == 1 )) && [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]] && [[ "${COMFY_MODELS}" != "${LOCAL_COMFY_MODELS}" ]]; then
+  log "Chép model hay dùng từ volume sang ổ container (đọc nhanh hơn volume)"
   mkdir -p "${LOCAL_COMFY_MODELS}"
-  reserve=$(( ${LOCAL_MODEL_CACHE_RESERVE_GB:-8} * 1024 * 1024 * 1024 ))   # chừa lại cho output/cache
+  reserve=$(( ${LOCAL_MODEL_CACHE_RESERVE_GB:-8} * 1024 * 1024 * 1024 ))
   mapfile -t model_files < <(
     cd "${COMFY_MODELS}" && {
-      # Thứ tự ưu tiên (không dùng ls vì ls tự sắp xếp lại): text encoder dùng cho mọi ảnh,
-      # Qwen-Image-Edit vẽ mọi cảnh (single_model), rồi Wan 14B I2V, S2V; model dự phòng sau cùng.
       for pattern in text_encoders/qwen_2.5_vl*.safetensors diffusion_models/qwen_image_edit*.safetensors \
         vae/qwen_image*.safetensors loras/Qwen-Image*.safetensors text_encoders/umt5*.safetensors \
         diffusion_models/wan2.2_i2v_high*.safetensors diffusion_models/wan2.2_i2v_low*.safetensors \
@@ -504,7 +786,6 @@ if [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]]; then
     }
   )
   declare -A seen_model=()
-  copied=0
   for rel in "${model_files[@]}"; do
     [[ -n "${rel}" && -z "${seen_model[$rel]:-}" ]] || continue
     seen_model[$rel]=1
@@ -521,7 +802,6 @@ if [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]]; then
       rm -f "${dst}" "${dst}.part"
       if cp "${src}" "${dst}.part" && mv -f "${dst}.part" "${dst}"; then
         echo "[CHÉP] ${rel} ($((size / 1024 / 1024)) MiB)"
-        copied=$((copied + 1))
         continue
       fi
       rm -f "${dst}.part"
@@ -530,6 +810,7 @@ if [[ "${LOCAL_MODEL_CACHE:-1}" != "0" ]]; then
   done
   MODEL_BASE="${LOCAL_COMFY_MODELS}"
 fi
+
 cat >"${CONFIG_DIR}/extra_model_paths.yaml" <<YAML
 ai_video_studio:
   base_path: ${MODEL_BASE}
@@ -541,8 +822,10 @@ ai_video_studio:
   audio_encoders: audio_encoders
   loras: loras
 YAML
+step_end
 
-log "8/8 - Khởi động ComfyUI"
+# ==============================================================================
+step_start "8/8 - Khởi động ComfyUI và kiểm tra tổng thể"
 if ! curl -fsS --max-time 3 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then
   start_detached "${RUN_DIR}/comfyui.pid" "${LOG_DIR}/comfyui.log" \
     env HF_HOME="${HF_HOME}" TORCH_HOME="${TORCH_HOME}" \
@@ -562,18 +845,31 @@ for node in WanImageToVideo TextEncodeQwenImageEditPlus ModelSamplingAuraFlow Wa
   fi
 done
 
-log "Kiểm tra tổng thể"
-(cd "${PROJECT_DIR}" && source "${RUNTIME_DIR}/env.sh" && "${COMFY_VENV}/bin/python" studio.py check) || \
+(cd "${PROJECT_DIR}" && source "${LOCAL_RUNTIME_DIR}/env.sh" && "${COMFY_VENV}/bin/python" studio.py check) || \
   echo "[CẢNH BÁO] Một số thành phần chưa sẵn sàng (xem danh sách trên); tool sẽ dùng phương án dự phòng."
+step_end
+
+TOTAL_SECS=$(( $(date +%s) - SETUP_START_TS ))
+FINAL_FREE_GB="$(container_disk_free_gb)"
 
 echo
 echo "============================================================"
-echo "CÀI ĐẶT HOÀN TẤT"
-echo "Project : ${PROJECT_DIR}"
-echo "Persistent runtime : ${RUNTIME_DIR}"
+echo "CÀI ĐẶT HOÀN TẤT - TỔNG KẾT THỜI GIAN"
+for i in "${!STEP_NAMES[@]}"; do
+  printf '  %-52s : %s\n' "${STEP_NAMES[$i]}" "$(format_elapsed "${STEP_SECS[$i]}")"
+done
+echo "------------------------------------------------------------"
+printf '  %-52s : %s\n' "TỔNG THỜI GIAN" "$(format_elapsed "${TOTAL_SECS}")"
+echo "------------------------------------------------------------"
+echo "Chế độ lưu trữ     : ${STORAGE_MODE}"
+echo "Project            : ${PROJECT_DIR}"
+echo "Runtime            : ${RUNTIME_DIR}"
 echo "Local runtime      : ${LOCAL_RUNTIME_DIR}"
-echo "Log     : ${LOG_DIR}"
-echo "Dung lượng runtime: $(du -sh "${RUNTIME_DIR}" | cut -f1)"
+echo "Log                : ${LOG_DIR}"
+echo "Ổ container trống  : ${FINAL_FREE_GB} GB"
+if (( FINAL_FREE_GB > 0 && FINAL_FREE_GB < DISK_WARN_GB )); then
+  echo "[CẢNH BÁO] Ổ đĩa container còn dưới ${DISK_WARN_GB} GB (${FINAL_FREE_GB} GB)!"
+fi
 echo
 echo "Sử dụng:"
 echo "  cd \"${PROJECT_DIR}\""

@@ -17,6 +17,21 @@
   sdxl_lora: "3d_render_style_xl.safetensors"
   sdxl_lora_strength: 0.8
 
+donghua_3d:
+  name: "Donghua tiên hiệp 3D điện ảnh"
+  positive: >-
+    cinematic Chinese 3D CGI fantasy animation, high-end donghua film still, physically based
+    rendering (PBR) materials, porcelain skin with subtle subsurface scattering, embroidered silk
+    hanfu and layered brocade, crystal and jade hair ornaments, cinematic volumetric light,
+    stylised facial proportions, finely detailed but coherent materials, expressive cinematic composition
+  negative: >-
+    2D anime, manga, cel shading, flat colors, flat illustration, sketch, photo of a real person,
+    live-action photography, western cartoon, chibi, plastic toy look, text, watermark, logo
+  motion_style: "cinematic Chinese 3D CGI fantasy animation, graceful grounded motion"
+  sdxl_checkpoint: ""
+  sdxl_lora: ""
+  sdxl_lora_strength: 0.0
+
 cinematic_realistic:
   name: "Điện ảnh tả thực"
   positive: >-

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """AI Video Studio - biến chương truyện thành video, chạy hoàn toàn bằng terminal.
 
-  python studio.py new  "Tên bộ truyện" [--from thu_muc_chuong]
-  python studio.py run  ten_du_an [--chapters 1-10] [--finish] [--stop-pod]
+  python studio.py new    "Tên bộ truyện" [--from thu_muc_chuong]
+  python studio.py run    ten_du_an [--chapters 1-10] [--max-scenes N] [--finish] [--stop-pod]
   python studio.py status ten_du_an
-  python studio.py redo ten_du_an --ch 3 [--scene 12] --stage image
+  python studio.py redo   ten_du_an --ch 3 [--scene 12] --stage image
+  python studio.py sync   ten_du_an <push|pull> [--chapters-folder thu_muc]
+  python studio.py voices
   python studio.py check
   python studio.py styles
 """
@@ -69,7 +71,8 @@ def cmd_voice(cfg, args) -> None:
 
 def cmd_new(cfg, args) -> None:
     project = Project(projects_dir(cfg), args.name)
-    imported = project.create(args.name, args.import_from)
+    default_art = cfg.get("series", {}).get("default_art_style", "donghua_3d")
+    imported = project.create(args.name, args.import_from, default_art_style=default_art)
     print(f"Đã tạo dự án: {project.root}")
     if imported:
         print(f"Đã nhập {len(imported)} chương từ {args.import_from}")
@@ -77,15 +80,25 @@ def cmd_new(cfg, args) -> None:
         set_project_voice(project, args.voice, args.voice_text)
     print(f"\n1. Chép file chương .txt vào: {project.chapters_dir}")
     print(f"2. (Tùy chọn) sửa {project.series_path} để chọn giọng đọc, thể loại, watermark")
-    print(f"3. Chạy: python studio.py run {project.slug}")
+    print(f"3. Chạy thử: python studio.py run {project.slug} --chapters 1 --max-scenes 3")
+    print(f"4. Chạy full: python studio.py run {project.slug}")
 
 
 def cmd_run(cfg, args) -> None:
     project = open_project(cfg, args.name)
+    if args.max_scenes is not None and args.max_scenes <= 0:
+        sys.exit("--max-scenes phải lớn hơn 0")
+    if args.tts_backend:
+        cfg.setdefault("tts", {})["backend"] = args.tts_backend
     options = {
         "force": [s.strip() for s in (args.force or "").split(",") if s.strip()],
         "until": args.until,
         "stop_pod": args.stop_pod,
+        "max_scenes": args.max_scenes,
+        "voice_mode": args.voice_mode,
+        "no_state_sync": args.no_state_sync,
+        "continuation": args.continuation,
+        "reanchor": args.reanchor,
     }
     if args.no_upload:
         cfg.setdefault("upload", {})["enabled"] = False
@@ -98,6 +111,8 @@ def cmd_redo(cfg, args) -> None:
     stage = {"image": "images", "img": "images"}.get(args.stage, args.stage)
     if stage not in STAGES:
         sys.exit(f"--stage phải là một trong: {', '.join(STAGES)}")
+    if args.tts_backend:
+        cfg.setdefault("tts", {})["backend"] = args.tts_backend
     redo = {}
     force = []
     if args.scene is not None:
@@ -106,7 +121,15 @@ def cmd_redo(cfg, args) -> None:
         redo = {args.ch: {args.scene}}
     else:
         force = [stage]
-    options = {"force": force + ["render"], "redo_scenes": redo, "stop_pod": False}
+    options = {
+        "force": force + ["render"],
+        "redo_scenes": redo,
+        "stop_pod": False,
+        "voice_mode": args.voice_mode,
+        "no_state_sync": args.no_state_sync,
+        "continuation": args.continuation,
+        "reanchor": args.reanchor,
+    }
     ok = Studio(cfg, project, options).run({args.ch}, finish=False)
     sys.exit(0 if ok else 1)
 
@@ -128,8 +151,10 @@ def cmd_status(cfg, args) -> None:
         print(f"Theo chương: {series['genre_by_chapter']}")
     chars = read_json(project.characters_path, {}) or {}
     locs = read_json(project.locations_path, {}) or {}
+    props = read_json(project.props_path, {}) or {}
     refs = sum(1 for c in chars.values() if c.get("anh_tham_chieu"))
-    print(f"Bible   : {len(chars)} nhân vật ({refs} có ảnh mẫu), {len(locs)} địa điểm\n")
+    voiced = sum(1 for c in chars.values() if c.get("voice_id") or c.get("voice"))
+    print(f"Bible   : {len(chars)} nhân vật ({refs} ảnh mẫu, {voiced} khóa giọng), {len(locs)} địa điểm, {len(props)} đạo cụ\n")
     print(f"{'Chương':>7} | {'Cảnh':>4} | {'Audio':>8} | {'Ảnh':>7} | {'Motion':>6} | Video")
     for number, _ in project.chapter_files():
         work = os.path.join(project.work_dir, f"ch{number:04d}")
@@ -182,11 +207,70 @@ def cmd_drive(cfg, args) -> None:
     print("[OK] Upload được, xem thư mục trên Drive." if ok else f"[XX] Upload lỗi, xem {drive.log_file}")
 
 
+def cmd_voices(cfg, args) -> None:
+    from core.tts_engine import TTSEngine
+    from core.voice_casting import NARRATOR_VOICE, is_narrator_voice, parse_voice_presets
+
+    tts_cfg = dict(cfg.get("tts") or {})
+    tts_cfg["backend"] = "vieneu"
+    tts = TTSEngine(tts_cfg)
+    try:
+        raw_voices = tts.list_voices()
+    except Exception as exc:
+        sys.exit(f"[XX] Không lấy được danh sách giọng VieNeu: {exc}")
+    finally:
+        tts.unload()
+
+    presets = parse_voice_presets(raw_voices)
+    if not presets:
+        print("Không có preset giọng nào trả về từ VieNeu.")
+        return
+    print(f"Danh sách preset VieNeu-TTS ({len(presets)} giọng):")
+    print(f"{'ID':<22} | {'Giới tính':<9} | {'Vùng':<8} | {'Phong cách':<14} | Ghi chú")
+    print("-" * 74)
+    for p in presets:
+        note = "narrator (mặc định)" if is_narrator_voice(p.id) else ""
+        print(f"{p.id:<22} | {p.gender:<9} | {p.region:<8} | {(p.style or '-'):<14} | {note}")
+    has_narrator = any(is_narrator_voice(p.id) for p in presets)
+    if not has_narrator:
+        print(f"\n[Cảnh báo] Không thấy preset narrator mặc định '{NARRATOR_VOICE}'.")
+
+
+def cmd_sync(cfg, args) -> None:
+    from core.drive_sync import DriveSync
+
+    upload_cfg = dict(cfg.get("upload") or {})
+    if args.chapters_folder:
+        upload_cfg["chapters_folder"] = args.chapters_folder
+    if args.action == "push":
+        project = open_project(cfg, args.name)
+        series = project.load_series()
+        folder = str(series.get("drive_folder") or series.get("title") or project.slug)
+        drive = DriveSync(upload_cfg, os.path.join(project.logs_dir, "upload.log"))
+        print(f"Đẩy state -> {' '.join(drive.state_destination(folder))}")
+        ok = drive.push_state(project.root, folder)
+        print("[OK] Đã đẩy state lên Drive." if ok else f"[XX] Đẩy state lỗi, xem {drive.log_file}")
+    else:
+        project = Project(projects_dir(cfg), args.name)
+        project.ensure_dirs()
+        os.makedirs(project.chapters_dir, exist_ok=True)
+        series = project.load_series() if os.path.exists(project.series_path) else {}
+        folder = str(series.get("drive_folder") or series.get("title") or args.name)
+        drive = DriveSync(upload_cfg, os.path.join(project.logs_dir, "upload.log"))
+        print(f"Kéo state <- {' '.join(drive.state_destination(folder))}")
+        ok = drive.pull_state(project.root, folder, include_chapters=True)
+        print("[OK] Đã kéo state từ Drive." if ok else f"[XX] Chưa kéo được state, xem {drive.log_file}")
+    sys.exit(0 if ok else 1)
+
+
 def cmd_check(cfg, args) -> None:
     from core.comfy_client import ComfyClient, ImageGenerator
+    from core.hardware import DISK_WARN_GB, check_disk_space
     from core.motion_client import MotionGenerator
     from core.ollama_client import OllamaClient
     from core.style import load_art_style
+    from core.tts_engine import TTSEngine
+    from core.voice_casting import NARRATOR_VOICE, is_narrator_voice, parse_voice_presets
 
     ok = True
 
@@ -198,6 +282,10 @@ def cmd_check(cfg, args) -> None:
     report("ffmpeg", bool(shutil.which("ffmpeg")))
     report("ffprobe", bool(shutil.which("ffprobe")))
     report("rclone", bool(shutil.which("rclone")), "chỉ cần khi upload Drive")
+    min_disk = float(cfg.get("runpod", {}).get("min_disk_free_gb", DISK_WARN_GB))
+    disk = check_disk_space("/", min_free_gb=min_disk)
+    report("Container disk", not disk["low"], f"còn {disk['free_gb']:.1f} / {disk['total_gb']:.1f} GB")
+
     ollama = OllamaClient(cfg.get("ollama", {}))
     if ollama.health():
         report("Ollama", True, ollama.host)
@@ -209,7 +297,8 @@ def cmd_check(cfg, args) -> None:
     if comfy.health():
         report("ComfyUI", True, comfy.host)
         try:
-            gen = ImageGenerator(comfy, cfg.get("image", {}), load_art_style("3d_donghua"))
+            default_art = cfg.get("series", {}).get("default_art_style", "donghua_3d")
+            gen = ImageGenerator(comfy, cfg.get("image", {}), load_art_style(default_art))
             gen.prepare()
             report("Workflow ảnh", True, f"{gen.active_workflow}{' + giữ mặt' if gen.edit_enabled else ''}")
         except Exception as exc:
@@ -224,7 +313,35 @@ def cmd_check(cfg, args) -> None:
         report("CUDA", torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else "")
     except ImportError:
         report("PyTorch", False, "chưa cài")
-    for module, label in (("omnivoice", "OmniVoice"), ("transformers", "Transformers (ASR)"), ("soundfile", "soundfile")):
+
+    tts_cfg = cfg.get("tts", {}) or {}
+    tts_backend = str(tts_cfg.get("backend", "vieneu")).strip().lower()
+    if tts_backend == "vieneu":
+        tts = TTSEngine(tts_cfg)
+        worker_py = tts._vieneu.worker_python if tts._vieneu else ""
+        has_venv = bool(worker_py and os.path.exists(worker_py))
+        report("VieNeu venv", has_venv, worker_py or "/opt/vieneu-venv/bin/python")
+        if has_venv:
+            try:
+                presets = parse_voice_presets(tts.list_voices())
+                has_narrator = any(is_narrator_voice(p.id) for p in presets)
+                report(
+                    f"VieNeu preset '{NARRATOR_VOICE}'",
+                    has_narrator,
+                    f"{len(presets)} preset" if has_narrator else "không tìm thấy preset narrator",
+                )
+            except Exception as exc:
+                report("VieNeu voices", False, str(exc))
+            finally:
+                tts.unload()
+    else:
+        try:
+            __import__("omnivoice")
+            report("OmniVoice", True)
+        except ImportError:
+            report("OmniVoice", False)
+
+    for module, label in (("transformers", "Transformers (ASR)"), ("soundfile", "soundfile")):
         try:
             __import__(module)
             report(label, True)
@@ -254,10 +371,16 @@ def main() -> None:
     p = sub.add_parser("run", help="Chạy toàn bộ quy trình")
     p.add_argument("name")
     p.add_argument("--chapters", help="Ví dụ: 1-10 hoặc 3,5,8 (mặc định: tất cả)")
+    p.add_argument("--max-scenes", type=int, default=None, help="Chế độ pilot: chỉ dựng N cảnh đầu mỗi chương (xuất Chuong_XXXX_pilot.mp4, không .done)")
     p.add_argument("--until", choices=STAGES, help="Dừng sau bước này (xem thử nhanh)")
     p.add_argument("--force", help=f"Làm lại các bước: {','.join(STAGES)},analyze,done (chạy lại cả chương đã .done)")
     p.add_argument("--finish", action="store_true", help="Ghép cả tập cuối dù chưa đủ số chương")
     p.add_argument("--no-upload", action="store_true", help="Không upload Google Drive")
+    p.add_argument("--no-state-sync", action="store_true", help="Bỏ qua pull/push state bền vững với Google Drive")
+    p.add_argument("--tts-backend", choices=["vieneu", "omnivoice"], default=None, help="Ghi đè TTS backend (mặc định theo settings.yaml)")
+    p.add_argument("--voice-mode", choices=["single", "per_character"], default=None, help="Ghi đè chế độ giọng đọc (single | per_character)")
+    p.add_argument("--continuation", action="store_true", help="Bật nối tiếp đầu-cuối (FLF2V) cho cảnh được đánh dấu continuation")
+    p.add_argument("--reanchor", action="store_true", help="Neo lại ảnh gốc cho mọi subclip I2V")
     p.add_argument("--stop-pod", action="store_true", help="Tự tắt RunPod khi xong")
     p.set_defaults(func=cmd_run)
 
@@ -266,6 +389,11 @@ def main() -> None:
     p.add_argument("--ch", type=int, required=True)
     p.add_argument("--scene", type=int)
     p.add_argument("--stage", required=True, help="direct | audio | image | motion | render")
+    p.add_argument("--tts-backend", choices=["vieneu", "omnivoice"], default=None, help="Ghi đè TTS backend")
+    p.add_argument("--voice-mode", choices=["single", "per_character"], default=None, help="Ghi đè chế độ giọng đọc")
+    p.add_argument("--no-state-sync", action="store_true", help="Bỏ qua pull/push state bền vững với Google Drive")
+    p.add_argument("--continuation", action="store_true", help="Bật FLF2V cho cảnh continuation")
+    p.add_argument("--reanchor", action="store_true", help="Neo lại ảnh gốc cho mọi subclip I2V")
     p.set_defaults(func=cmd_redo)
 
     p = sub.add_parser("analyze", help="Phân tích lại thể loại/thời đại bộ truyện")
@@ -276,6 +404,13 @@ def main() -> None:
     p.add_argument("name")
     p.set_defaults(func=cmd_status)
 
+    p = sub.add_parser("sync", help="Đồng bộ trạng thái bền vững (_state/) với Google Drive")
+    p.add_argument("name")
+    p.add_argument("action", choices=["push", "pull"], help="push (đẩy lên Drive) | pull (kéo từ Drive)")
+    p.add_argument("--chapters-folder", default=None, help="Ghi đè thư mục chương đầu vào khi pull")
+    p.set_defaults(func=cmd_sync)
+
+    sub.add_parser("voices", help="Liệt kê danh sách preset giọng thật của VieNeu-TTS").set_defaults(func=cmd_voices)
     sub.add_parser("styles", help="Liệt kê thể loại và phong cách vẽ").set_defaults(func=cmd_styles)
     sub.add_parser("check", help="Kiểm tra dịch vụ, model, GPU").set_defaults(func=cmd_check)
 

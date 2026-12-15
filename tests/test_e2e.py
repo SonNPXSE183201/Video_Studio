@@ -23,6 +23,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHAPTER = os.path.join(ROOT, "projects", "thu_nghiem", "chapters", "Chuong_0001.txt")
 
 
+FAKE_VIENEU_PRESETS = [
+    {"id": "Ngọc Huyền", "label": "Ngọc Huyền (Nữ, Miền Bắc)", "gender": "female", "region": "north", "style": "natural"},
+    {"id": "Anh Khôi", "label": "Anh Khôi (Nam, Miền Bắc)", "gender": "male", "region": "north", "style": "storytelling"},
+    {"id": "Hải Đăng", "label": "Hải Đăng (Nam, Miền Bắc)", "gender": "male", "region": "north", "style": "natural"},
+    {"id": "Thiền Tâm Đức", "label": "Thiền Tâm Đức (Nam, Miền Bắc)", "gender": "male", "region": "north", "style": "curated"},
+    {"id": "Trúc Ly", "label": "Trúc Ly (Nữ, Miền Bắc)", "gender": "female", "region": "north", "style": "natural"},
+]
+
+
 class FakeOllama:
     model, vision_model, host = "fake-llm", "fake-vlm", "fake"
 
@@ -38,17 +47,26 @@ class FakeOllama:
     def unload_all(self):
         pass
 
-    def generate_json(self, prompt, system_prompt="", images=None, model=None, temperature=None):
+    def generate_json(self, prompt, system_prompt="", images=None, model=None, temperature=None, json_schema=None):
         if "GENRE PRESETS" in prompt:
-            return {"genre": "tien_hiep", "art_style": "3d_donghua", "era_en": "ancient", "setting_en": "a cultivation world", "reason_vi": "tu tiên"}
-        if "KNOWN CHARACTERS" in prompt:
+            return {"genre": "tien_hiep", "art_style": "donghua_3d", "era_en": "ancient", "setting_en": "a cultivation world", "reason_vi": "tu tiên"}
+        if "KNOWN CHARACTERS" in prompt or "ACTIVE/RETRIEVED CHARACTERS:" in prompt:
             return {
                 "characters": [
-                    {"id": "", "canonical_name": "Kế Duyên", "gender": "male", "role": "main", "appearance_en": "young man, black hair, thin face", "outfit_en": "grey robe"},
-                    {"id": "", "canonical_name": "Hoàng lão đầu", "aliases": ["Hoàng lão"], "gender": "male", "role": "supporting", "appearance_en": "old bald man with a pipe"},
+                    {"id": "", "canonical_name": "Kế Duyên", "gender": "male", "role": "main", "age_group": "young", "appearance_en": "young man, black hair, thin face", "outfit_en": "grey robe"},
+                    {"id": "", "canonical_name": "Hoàng lão đầu", "aliases": ["Hoàng lão"], "gender": "male", "role": "support", "age_group": "elder", "appearance_en": "old bald man with a pipe"},
                 ],
                 "locations": [{"name": "Tằng Đầu Thị", "description_en": "lakeside market town with wooden houses"}],
+                "props": [{"name": "Cần câu trúc", "category": "artifact", "visual_en": "weathered bamboo fishing rod with silk line", "owner_char_id": "keduyen"}],
             }
+        if "Attribute each dialogue/thought chunk" in prompt:
+            payload = json.loads(prompt.split("CHUNKS:\n", 1)[1].split("\nUse Vietnamese", 1)[0])
+            speakers = []
+            for item in payload:
+                speakers.append({"chunk_id": item["chunk_id"], "speaker_id": "keduyen", "gender": "male", "age_group": "young", "confidence": 0.9})
+            return {"speakers": speakers}
+        if prompt.startswith("Summarize Chapter"):
+            return {"summary_en": "Ke Duyen visits Tang Dau Thi market town.", "arc_state": {"current_location_id": "tangdauthi"}}
         if images:
             self.qa_calls += 1
             is_scene = "portrait of" not in prompt and "people: single" in prompt
@@ -72,7 +90,7 @@ class FakeOllama:
                     "location_id": "tangdauthi",
                     "shot_type": "medium_shot",
                     "motion_priority": 3 if item["scene_index"] % 4 == 0 else 1,
-                    "speaker_id": "keduyen" if has_hero and "“" in item["text"] else "",
+                    "speaker_id": "keduyen" if has_hero and ("“" in item["text"] or '"' in item["text"]) else "",
                     "action_beats_en": ["he picks up a cup", "he drinks slowly"] if has_hero else [],
                     "props_en": "a tea cup",
                 })
@@ -118,6 +136,8 @@ class FakeMotion:
     def __init__(self):
         self.calls = 0
         self.s2v_calls = []
+        self.chain_calls = []
+        self.continuation_calls = []
 
     def settings_fingerprint(self):
         return {"fake": 1}
@@ -133,17 +153,24 @@ class FakeMotion:
                         "-vf", "scale=416:232,zoompan=z='1+0.002*on':d=48:s=416x232:fps=16",
                         "-pix_fmt", "yuv420p", output_path], capture_output=True, check=True)
 
-    def generate_chain(self, image_path, prompts, negative, seed, seconds, output_path):
+    def generate_chain(self, image_path, prompts, negative, seed, seconds, output_path, reanchor=False):
         self.calls += 1
         self.last_prompts = prompts
+        self.chain_calls.append({"image": image_path, "reanchor": reanchor, "output": output_path})
         self._clip(image_path, 2.0 * self.clips_needed(seconds), output_path)
+        return True
+
+    def generate_continuation(self, start_frame, end_frame, prompt, negative, seed, output_path):
+        self.calls += 1
+        self.continuation_calls.append({"start": start_frame, "end": end_frame, "output": output_path})
+        self._clip(start_frame, 2.0, output_path)
         return True
 
     def generate_s2v(self, image_path, audio_path, prompt, negative, seed, output_path):
         import soundfile as sf
 
         data, sr = sf.read(audio_path)
-        self.s2v_calls.append({"prompt": prompt, "seconds": len(data) / sr, "voiced": float((abs(data) > 0).mean())})
+        self.s2v_calls.append({"prompt": prompt, "seconds": len(data) / sr, "sr": sr, "voiced": float((abs(data) > 0).mean())})
         self._clip(image_path, len(data) / sr + 0.3, output_path)
         return True
 
@@ -153,12 +180,19 @@ class FakeASR:
 
     def __init__(self, tts):
         self.tts = tts
+        self.ignore_terms = []
+
+    def set_ignore_terms(self, terms):
+        self.ignore_terms = list(terms or ())
 
     def transcribe(self, samples, sr):
         text, attempt = self.tts.last
         if "Biết" in text and attempt == 1:
             return "xyz"  # lần đầu "đọc vấp" -> phải sinh lại
         return text
+
+    def transcribe_batch(self, items, batch_size=8):
+        return [None] * len(items)
 
     def unload(self):
         pass
@@ -170,6 +204,9 @@ class FakeTTS:
     def __init__(self):
         self.attempts = {}
         self.last = ("", 0)
+
+    def list_voices(self, force_load=False):
+        return list(FAKE_VIENEU_PRESETS)
 
     def synthesize(self, text, ref_audio, ref_text, seed):
         self.attempts[text] = self.attempts.get(text, 0) + 1
@@ -222,6 +259,7 @@ class EndToEndTests(unittest.TestCase):
                 studio.ollama, studio.comfy = FakeOllama(), FakeComfy()
                 studio._images, studio._motion = FakeImages(), FakeMotion()
                 studio.tts.synthesize = tts.synthesize
+                studio.tts.list_voices = tts.list_voices
                 studio.audio.asr = studio.asr = FakeASR(tts)
                 return studio, tts
 

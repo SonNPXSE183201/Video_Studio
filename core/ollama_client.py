@@ -15,7 +15,9 @@ class OllamaClient:
     def __init__(self, cfg: Dict[str, Any]):
         self.host = str(cfg.get("host", "http://127.0.0.1:11434")).rstrip("/")
         self.model = cfg.get("model", "qwen2.5:14b")
-        self.vision_model = cfg.get("vision_model", "qwen2.5vl:7b")
+        self.vision_model = cfg.get("vision_model") or self.model
+        self.fallback_model = cfg.get("fallback_model", "qwen2.5:14b")
+        self.fallback_vision_model = cfg.get("fallback_vision_model", "qwen2.5vl:7b")
         self.timeout = int(cfg.get("timeout_seconds", 300))
         self.retries = max(0, int(cfg.get("retries", 2)))
         self.temperature = float(cfg.get("temperature", 0.2))
@@ -94,13 +96,15 @@ class OllamaClient:
         images: Optional[List[str]] = None,
         model: Optional[str] = None,
         temperature: Optional[float] = None,
+        json_schema: Optional[Dict[str, Any]] = None,
     ) -> Optional[Any]:
+        requested_model = model or self.model
         payload: Dict[str, Any] = {
-            "model": model or self.model,
+            "model": requested_model,
             "prompt": prompt,
             "system": system_prompt,
             "stream": False,
-            "format": "json",
+            "format": json_schema or "json",
             "options": {
                 "temperature": self.temperature if temperature is None else temperature,
                 "top_p": 0.9,
@@ -111,19 +115,27 @@ class OllamaClient:
         if images:
             payload["images"] = [self.encode_image(p) for p in images]
 
-        for attempt in range(self.retries + 1):
-            try:
-                res = requests.post(f"{self.host}/api/generate", json=payload, timeout=self.timeout)
-                if res.status_code != 200:
-                    log(f"Ollama HTTP {res.status_code}: {res.text[:200]}", "LLM")
-                else:
-                    parsed = self._parse_json(res.json().get("response", ""))
-                    if parsed is not None:
-                        return parsed
-                    log("Ollama trả JSON hỏng.", "LLM")
-            except Exception as exc:
-                log(f"Ollama lỗi: {exc}", "LLM")
-            if attempt < self.retries:
-                payload["options"]["temperature"] = min(0.7, payload["options"]["temperature"] + 0.15)
-                time.sleep(2 + attempt * 3)
+        candidates = [requested_model]
+        fallback = self.fallback_vision_model if images else self.fallback_model
+        if fallback and fallback != requested_model:
+            candidates.append(fallback)
+        for candidate_index, candidate in enumerate(candidates):
+            payload["model"] = candidate
+            for attempt in range(self.retries + 1):
+                try:
+                    res = requests.post(f"{self.host}/api/generate", json=payload, timeout=self.timeout)
+                    if res.status_code != 200:
+                        log(f"Ollama HTTP {res.status_code} ({candidate}): {res.text[:200]}", "LLM")
+                    else:
+                        parsed = self._parse_json(res.json().get("response", ""))
+                        if parsed is not None:
+                            return parsed
+                        log("Ollama trả JSON hỏng.", "LLM")
+                except Exception as exc:
+                    log(f"Ollama lỗi với {candidate}: {exc}", "LLM")
+                if attempt < self.retries:
+                    payload["options"]["temperature"] = min(0.7, payload["options"]["temperature"] + 0.15)
+                    time.sleep(2 + attempt * 3)
+            if candidate_index == 0 and len(candidates) > 1:
+                log(f"Model {candidate} không dùng được, thử fallback {candidates[1]}.", "LLM")
         return None

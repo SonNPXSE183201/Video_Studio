@@ -12,13 +12,14 @@
   "5": {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": ["4", 0], "shift": "{{shift}}"}},
   "20": {"_optional": "ref_image_1", "class_type": "LoadImage", "inputs": {"image": "{{ref_image_1}}"}},
   "21": {"_optional": "ref_image_2", "class_type": "LoadImage", "inputs": {"image": "{{ref_image_2}}"}},
+  "22": {"_optional": "ref_image_3", "class_type": "LoadImage", "inputs": {"image": "{{ref_image_3}}"}},
   "6": {
     "class_type": "TextEncodeQwenImageEditPlus",
-    "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{positive}}", "image1": ["20", 0], "image2": ["21", 0]}
+    "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{positive}}", "image1": ["20", 0], "image2": ["21", 0], "image3": ["22", 0]}
   },
   "7": {
     "class_type": "TextEncodeQwenImageEditPlus",
-    "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{negative}}", "image1": ["20", 0], "image2": ["21", 0]}
+    "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "{{negative}}", "image1": ["20", 0], "image2": ["21", 0], "image3": ["22", 0]}
   },
   "8": {"class_type": "EmptySD3LatentImage", "inputs": {"width": "{{width}}", "height": "{{height}}", "batch_size": 1}},
   "9": {

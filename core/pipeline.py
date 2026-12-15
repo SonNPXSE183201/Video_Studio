@@ -8,16 +8,19 @@ import traceback
 import numpy as np
 from typing import Any, Dict, List, Optional, Set
 
-from core.asr_checker import ASRChecker
+from core.asr_checker import ASRChecker, collect_ignore_terms
 from core.audio_builder import AudioBuilder
+from core.audio_utils import extract_speaker_track, speaker_intervals
 from core.character_registry import CharacterRegistry
 from core.comfy_client import ComfyClient, ImageGenerator
 from core.drive_sync import DriveSync
+from core.hardware import DISK_WARN_GB, apply_quality, detect, warn_if_low_disk
 from core.image_qa import ImageQA
 from core.location_registry import LocationRegistry
 from core.motion_client import MotionGenerator
 from core.ollama_client import OllamaClient
 from core.project import Project
+from core.prop_registry import PropRegistry
 from core.scene_director import SceneDirector
 from core.series_analyzer import analyze_series, heuristic_genre, heuristic_themes
 from core.storyboard import contact_sheet, thumbnail, write_report
@@ -35,6 +38,7 @@ from core.text_processor import build_chunks, chapter_title, clean_paragraphs, e
 from core.tts_engine import TTSEngine
 from core.utils import file_fingerprint, fingerprint, format_duration, log, read_json, set_log_file, write_json
 from core.video_renderer import VideoRenderer
+from core.voice_casting import NARRATOR_VOICE, VoiceCaster
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STAGES = ("direct", "audio", "images", "motion", "render")
@@ -59,19 +63,24 @@ class Studio:
         self.force: Set[str] = set(self.opt.get("force") or [])
         self.until: Optional[str] = self.opt.get("until")
         self.redo_scenes: Dict[int, Set[int]] = self.opt.get("redo_scenes") or {}
+        raw_max = self.opt.get("max_scenes")
+        self.max_scenes: Optional[int] = int(raw_max) if raw_max is not None and int(raw_max) > 0 else None
         project.ensure_dirs()
         set_log_file(os.path.join(project.logs_dir, "studio.log"))
 
         # Tự nâng chất lượng theo VRAM/RAM của pod (settings.yaml > quality).
-        from core.hardware import apply_quality, detect
-
-        hw = detect()
+        min_disk_gb = float(cfg.get("runpod", {}).get("min_disk_free_gb", DISK_WARN_GB))
+        hw = detect(min_disk_gb=min_disk_gb)
         base_llm = (cfg.get("ollama") or {}).copy()
         cfg, tier, changes = apply_quality(cfg, hw)
         self.cfg = cfg
         if hw.get("vram_gb"):
-            log(f"Pod: {hw.get('gpu') or 'GPU'} {hw['vram_gb']:.0f} GB VRAM, RAM {hw.get('ram_gb', 0):.0f} GB"
-                f" -> mức chất lượng '{tier}'" + (f": {changes}" if changes else ""), "Studio")
+            log(
+                f"Pod: {hw.get('gpu') or 'GPU'} {hw['vram_gb']:.0f} GB VRAM, "
+                f"RAM {hw.get('ram_gb', 0):.0f} GB, Disk trống {hw.get('disk_free_gb', 0):.0f} GB"
+                f" -> mức chất lượng '{tier}'" + (f": {changes}" if changes else ""),
+                "Studio",
+            )
 
         self.ollama = OllamaClient(cfg.get("ollama", {}))
         # Model LLM/VLM của mức cao chưa tải được thì dùng lại bản mặc định.
@@ -89,6 +98,7 @@ class Studio:
         self.audio = AudioBuilder(self.tts, self.asr, cfg.get("tts", {}), cfg.get("asr", {}), project.cache_dir)
         self.chars = CharacterRegistry(project.characters_path)
         self.locs = LocationRegistry(project.locations_path)
+        self.props = PropRegistry(project.props_path)
         self.drive = DriveSync(cfg.get("upload", {}), os.path.join(project.logs_dir, "upload.log"))
         self.series: Dict[str, Any] = {}
         self.style: Dict[str, Any] = {}
@@ -116,9 +126,47 @@ class Studio:
         return self._motion
 
     @property
+    def pilot_mode(self) -> bool:
+        return self.max_scenes is not None
+
+    @property
     def drive_folder(self) -> str:
         """Thư mục của bộ truyện trên Drive: series.yaml > drive_folder, hoặc tên truyện."""
         return str(self.series.get("drive_folder") or self.series.get("title") or self.project.slug)
+
+    def _min_disk_free_gb(self) -> float:
+        return float(self.cfg.get("runpod", {}).get("min_disk_free_gb", DISK_WARN_GB))
+
+    def _state_sync_enabled(self) -> bool:
+        return (
+            not self.opt.get("no_state_sync")
+            and self.drive.available()
+            and bool(getattr(self.drive, "state_sync_enabled", True))
+        )
+
+    def _pull_state(self) -> bool:
+        if not self._state_sync_enabled():
+            return False
+        series_hint = self.project.load_series()
+        series_name = str(series_hint.get("drive_folder") or series_hint.get("title") or self.project.slug)
+        pulled = self.drive.pull_state(self.project.root, series_name)
+        if pulled:
+            self.chars = CharacterRegistry(self.project.characters_path)
+            self.locs = LocationRegistry(self.project.locations_path)
+            self.props = PropRegistry(self.project.props_path)
+        return pulled
+
+    def _push_state(self, reason: str = "") -> bool:
+        if not self._state_sync_enabled():
+            return False
+        if self.series:
+            folder = self.drive_folder
+        else:
+            series_hint = self.project.load_series()
+            folder = str(series_hint.get("drive_folder") or series_hint.get("title") or self.project.slug)
+        if reason:
+            log(f"Đồng bộ state lên Drive ({reason})...", "Drive")
+        return self.drive.push_state(self.project.root, folder)
 
     def free_gpu(self, keep: str) -> None:
         """Chỉ giữ một nhóm model trên GPU để không tràn VRAM."""
@@ -157,8 +205,12 @@ class Studio:
                 self.ollama.unload_all()
             else:
                 genre = heuristic_genre("\n".join(samples))
+                default_art = (
+                    load_style(genre).get("default_art_style")
+                    or self.cfg.get("series", {}).get("default_art_style", "donghua_3d")
+                )
                 result = {"genre": genre, "themes": heuristic_themes("\n".join(samples)),
-                          "art_style": load_style(genre).get("default_art_style"), "analysis_note": "heuristic (Ollama không chạy)"}
+                          "art_style": default_art, "analysis_note": "heuristic (Ollama không chạy)"}
             for key, value in result.items():
                 if key in ("genre", "art_style", "themes"):
                     if series.get(key) in (None, "", "auto") or "analyze" in self.force:
@@ -181,7 +233,8 @@ class Studio:
                 raise RuntimeError(f"genre '{genre}' không hợp lệ. Có: {', '.join(sorted(valid))}")
         self.series = series
         self.style = apply_themes(load_style(series["genre"]), series["themes"])
-        self.art = load_art_style(series["art_style"])
+        art_name = series.get("art_style") or self.cfg.get("series", {}).get("default_art_style", "donghua_3d")
+        self.art = load_art_style(art_name)
 
     def _chapter_style(self, number: int, text: str) -> List[str]:
         """Chọn preset cho chương (genre_by_chapter / tự nhận thời đại) và cộng chủ đề."""
@@ -202,10 +255,29 @@ class Studio:
         return notes
 
     def director(self) -> SceneDirector:
-        return SceneDirector(self.ollama, self.chars, self.locs, self.style, self.art, self.series, self.cfg.get("director", {}))
+        return SceneDirector(
+            self.ollama, self.chars, self.locs, self.style, self.art, self.series,
+            self.cfg.get("director", {}), self.props,
+        )
 
     def voice(self) -> Dict[str, Any]:
-        voice = self.series.get("voice") or {}
+        series_voice = self.series.get("voice") or {}
+        if getattr(self.tts, "backend", "omnivoice") == "vieneu":
+            mode = str(
+                self.opt.get("voice_mode")
+                or series_voice.get("mode")
+                or self.cfg.get("tts", {}).get("voice_mode", "per_character")
+            )
+            overrides = dict(series_voice.get("overrides") or {})
+            narrator = str(self.cfg.get("tts", {}).get("narrator_voice") or NARRATOR_VOICE)
+            return {
+                "ref_audio": None,
+                "ref_text": None,
+                "fp": fingerprint("vieneu", narrator, mode),
+                "mode": mode,
+                "overrides": overrides,
+            }
+        voice = series_voice
         ref_audio = resolve_path(str(voice.get("ref_audio") or ""), self.project)
         ref_text_path = resolve_path(str(voice.get("ref_text") or ""), self.project)
         if not ref_audio or not os.path.exists(ref_audio):
@@ -242,6 +314,7 @@ class Studio:
         started = time.time()
         failures: List[int] = []
         try:
+            self._pull_state()
             self.ensure_series()
             chapters = [(n, p) for n, p in self.project.chapter_files() if chapter_filter is None or n in chapter_filter]
             done = [n for n, _ in chapters if self.project.is_done(n)]
@@ -253,19 +326,26 @@ class Studio:
                 log("Không có chương nào cần xử lý.", "Studio")
                 failures.append(0)   # báo "không làm gì", nhưng vẫn tắt pod nếu có --stop-pod
             else:
-                log(f"Dự án '{self.project.slug}': {len(chapters)} chương cần kiểm tra.", "Studio")
+                mode_note = f" [PILOT: tối đa {self.max_scenes} cảnh/chương]" if self.pilot_mode else ""
+                log(f"Dự án '{self.project.slug}': {len(chapters)} chương cần kiểm tra.{mode_note}", "Studio")
             for number, path in chapters:
                 try:
+                    warn_if_low_disk(self.project.root, min_free_gb=self._min_disk_free_gb())
                     self.process_chapter(number, path)
+                    self._push_state(f"xong chương {number}")
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
                     failures.append(number)
                     log(f"CHƯƠNG {number} LỖI: {exc}", "LỖI")
                     log(traceback.format_exc()[-2000:], "LỖI")
-            if chapters and self.until in (None, "render"):
+            if chapters and self.until in (None, "render") and not self.pilot_mode:
                 self.build_episodes(finish)
         finally:
+            try:
+                self._push_state("kết thúc phiên")
+            except Exception as exc:
+                log(f"Đồng bộ state cuối phiên lỗi: {exc}", "Cảnh báo")
             self.free_gpu(keep="none")
             if os.path.exists(lock):
                 os.remove(lock)
@@ -331,49 +411,114 @@ class Studio:
         director = self.director()
         dcfg = self.cfg.get("director", {})
         direct_fp = fingerprint(director.fingerprint("\n".join(paragraphs)), [c["display"] for c in chunks])
-        scenes_path = os.path.join(work, "scenes.json")
-        cached = read_json(scenes_path)
+        full_scenes_path = os.path.join(work, "scenes.json")
+        scenes_path = (
+            os.path.join(work, f"scenes_pilot_{self.max_scenes}.json")
+            if self.pilot_mode
+            else full_scenes_path
+        )
+        full_cached = read_json(full_scenes_path)
+        cached = full_cached if (self.pilot_mode and full_cached and full_cached.get("fp") == direct_fp) else read_json(scenes_path)
         if "direct" in self.force or not cached or cached.get("fp") != direct_fp:
             self.require("ollama")
             self.free_gpu(keep="ollama")
-            log("Quét Story Bible (nhân vật, địa điểm)...", "Đạo diễn")
+            log("Quét Story Bible (nhân vật, địa điểm, đạo cụ)...", "Đạo diễn")
             director.discover_bible(paragraphs, number)
+            director.attribute_audio_chunks(chunks, number)
             scenes = SceneDirector.group_scenes(
                 chunks, int(dcfg.get("scene_target_chars", 230)), int(dcfg.get("scene_max_chars", 360))
             )
-            log(f"Phân {len(scenes)} cảnh, đạo diễn bằng {self.ollama.model}...", "Đạo diễn")
+            if self.pilot_mode and self.max_scenes:
+                total_scenes = len(scenes)
+                scenes = scenes[: self.max_scenes]
+                log(f"Chế độ pilot: chỉ đạo diễn {len(scenes)}/{total_scenes} cảnh đầu bằng {self.ollama.model}...", "Đạo diễn")
+            else:
+                log(f"Phân {len(scenes)} cảnh, đạo diễn bằng {self.ollama.model}...", "Đạo diễn")
             directed = director.direct(scenes, number)
             write_json(scenes_path, {"fp": direct_fp, "scenes": directed})
             self.ollama.unload_all()
-            state.pop("render_fp", None)
+            state.pop("pilot_render_fp" if self.pilot_mode else "render_fp", None)
         else:
             directed = cached["scenes"]
+            if self.pilot_mode and self.max_scenes:
+                directed = directed[: self.max_scenes]
+            self._restore_chunk_attribution(chunks, directed)
             log(f"Dùng phân cảnh đã có ({len(directed)} cảnh).", "Đạo diễn")
         self.project.save_chapter_state(number, state)
         if self.until == "direct":
             return
         compiled = director.compile(directed, number, lambda idx: self.project.scene_override(number, idx))
-        write_json(os.path.join(work, "prompts.json"), [
+        prompts_name = f"prompts_pilot_{len(compiled)}.json" if self.pilot_mode else "prompts.json"
+        write_json(os.path.join(work, prompts_name), [
             {k: s.get(k) for k in ("index", "text", "positive", "negative", "motion_prompt", "reference_images", "seed")}
             for s in compiled
         ])
 
         # ---------------- 2. giọng đọc
+        if self.pilot_mode:
+            pilot_chunk_ids = {cid for s in compiled for cid in s["chunk_ids"]}
+            audio_chunks = [c for c in chunks if c["id"] in pilot_chunk_ids]
+            audio_wav = os.path.join(work, "audio", f"chapter_pilot_{len(compiled)}.wav")
+            timeline_path = os.path.join(work, "audio", f"timeline_pilot_{len(compiled)}.json")
+            ass_target = os.path.join(work, "render_pilot", f"subs_pilot_{len(compiled)}.ass")
+        else:
+            audio_chunks = chunks
+            audio_wav = os.path.join(work, "audio", "chapter.wav")
+            timeline_path = os.path.join(work, "audio", "timeline.json")
+            ass_target = os.path.join(work, "render", "subs.ass")
+
         voice = self.voice()
-        audio_wav = os.path.join(work, "audio", "chapter.wav")
-        timeline_path = os.path.join(work, "audio", "timeline.json")
         if "audio" in self.force and os.path.exists(timeline_path):
             os.remove(timeline_path)
+
+        voice_resolver = None
+        if getattr(self.tts, "backend", "omnivoice") == "vieneu":
+            presets = self.tts.list_voices()
+            caster = VoiceCaster(
+                presets,
+                mode=voice.get("mode", "per_character"),
+                overrides=voice.get("overrides"),
+                accent_pool=str(self.cfg.get("tts", {}).get("accent_pool", "north_first")),
+            )
+            if caster.mode == "per_character":
+                before_voices = {cid: self.chars.get_voice(cid) for cid in self.chars.characters}
+                caster.cast_for_chunks(audio_chunks, self.chars)
+                after_voices = {cid: self.chars.get_voice(cid) for cid in self.chars.characters}
+                self.chars.save()
+                if after_voices != before_voices:
+                    self._push_state("khóa giọng nhân vật")
+            voice_resolver = caster
+
+        ignore_terms = collect_ignore_terms(
+            glossary=self.project.load_glossary(),
+            characters=self.chars,
+            locations=self.locs,
+            props=self.props,
+            names_file=os.path.join(self.project.bible_dir, "names.txt"),
+        )
+        if hasattr(self.asr, "set_ignore_terms"):
+            self.asr.set_ignore_terms(ignore_terms)
+
         self.free_gpu(keep="tts")
         self.audio.force = "audio" in self.force
-        timeline = self.audio.build(chunks, voice["ref_audio"], voice["ref_text"], voice["fp"], audio_wav, timeline_path)
+        timeline = self.audio.build(
+            audio_chunks,
+            voice["ref_audio"],
+            voice["ref_text"],
+            voice["fp"],
+            audio_wav,
+            timeline_path,
+            voice_resolver=voice_resolver,
+            ignore_terms=ignore_terms,
+            registry=self.chars,
+        )
         self.tts.unload()
         self.asr.unload()
         ass_path = None
         subtitle_cfg = self.cfg.get("video", {}).get("subtitle", {})
         if subtitle_cfg.get("enabled", True):
             ass_path = SubtitleGenerator(subtitle_cfg, tuple(self.cfg.get("video", {}).get("resolution", [1920, 1080]))).generate(
-                timeline, os.path.join(work, "render", "subs.ass")
+                timeline, ass_target
             )
         durations = self._scene_durations(compiled, timeline)
         if self.until == "audio":
@@ -386,21 +531,24 @@ class Studio:
         compiled = director.compile(directed, number, lambda idx: self.project.scene_override(number, idx))
         self._render_images(compiled, number, work, state)
         if self.until == "images":
-            self._outputs(number, title, compiled, durations, timeline, state, work)
+            self._outputs(number, title, compiled, durations, timeline, state, work, suffix="_pilot" if self.pilot_mode else "")
             return
 
         # ---------------- 4. chuyển động
         clips: Dict[int, str] = {}
         if self.cfg.get("motion", {}).get("enabled", True):
             clips = self._render_motion(compiled, durations, number, work, state,
-                                        timeline=timeline, chunks=chunks, audio_wav=audio_wav)
+                                        timeline=timeline, chunks=audio_chunks, audio_wav=audio_wav)
         if self.until == "motion":
-            self._outputs(number, title, compiled, durations, timeline, state, work, clips)
+            self._outputs(number, title, compiled, durations, timeline, state, work, clips, suffix="_pilot" if self.pilot_mode else "")
             return
 
         # ---------------- 5. dựng phim
         self.free_gpu(keep="none")
-        out = self.project.chapter_video_path(number)
+        out = self.project.chapter_pilot_video_path(number) if self.pilot_mode else self.project.chapter_video_path(number)
+        fp_key = "pilot_render_fp" if self.pilot_mode else "render_fp"
+        uploaded_key = "pilot_uploaded" if self.pilot_mode else "chapter_uploaded"
+        render_dir = os.path.join(work, "render_pilot") if self.pilot_mode else os.path.join(work, "render")
         bgm = self._pick_bgm(number)
         render_fp = fingerprint(
             timeline.get("audio_fp"),
@@ -411,8 +559,9 @@ class Studio:
             file_fingerprint(ass_path),
             self.series.get("watermark"),
             file_fingerprint(bgm),
+            self.max_scenes,
         )
-        if "render" not in self.force and state.get("render_fp") == render_fp and os.path.exists(out):
+        if "render" not in self.force and state.get(fp_key) == render_fp and os.path.exists(out):
             log(f"Video chương đã mới nhất: {out}", "Render")
         else:
             renderer = self.renderer()
@@ -428,18 +577,56 @@ class Studio:
                 )
             log(f"Dựng video {format_duration(timeline['total_duration_sec'])} ({len(visual)} cảnh)...", "Render")
             renderer.render_chapter(
-                visual, audio_wav, ass_path, out, os.path.join(work, "render"),
+                visual, audio_wav, ass_path, out, render_dir,
                 timeline["total_duration_sec"], self.series.get("watermark", ""), bgm,
             )
-            state["render_fp"] = render_fp
-            state.pop("chapter_uploaded", None)
+            state[fp_key] = render_fp
+            state.pop(uploaded_key, None)
             self.project.save_chapter_state(number, state)
             log(f"XONG: {out}", "Render")
-        self._outputs(number, title, compiled, durations, timeline, state, work, clips)
-        if self.cfg.get("upload", {}).get("upload_chapters", False) and not state.get("chapter_uploaded"):
+        self._outputs(number, title, compiled, durations, timeline, state, work, clips, suffix="_pilot" if self.pilot_mode else "")
+        if self.pilot_mode:
+            # Chế độ pilot luôn upload bản chạy thử nếu upload.enabled=true, và KHÔNG đánh dấu .done.
+            if self.cfg.get("upload", {}).get("enabled", True):
+                marker = f"{out}.uploaded"
+                if os.path.exists(marker):
+                    os.remove(marker)
+                if self.drive.upload(out, f"{self.drive_folder}/chapters"):
+                    state[uploaded_key] = True
+                    self.project.save_chapter_state(number, state)
+        elif self.cfg.get("upload", {}).get("upload_chapters", False) and not state.get(uploaded_key):
             if self.drive.upload(out, f"{self.drive_folder}/chapters"):
-                state["chapter_uploaded"] = True
+                state[uploaded_key] = True
                 self.project.save_chapter_state(number, state)
+
+    def _restore_chunk_attribution(self, chunks: List[Dict[str, Any]], directed: List[Dict[str, Any]]) -> None:
+        """Khôi phục speaker_id/kind từ scenes.json đã cache vào chunks để giữ cache audio nhất quán."""
+        by_id: Dict[Any, Dict[str, Any]] = {}
+        scene_speaker_by_chunk: Dict[Any, Optional[str]] = {}
+        for scene in directed:
+            scene_spk = (scene.get("meta") or {}).get("speaker_id")
+            for cid in scene.get("chunk_ids") or []:
+                if scene_spk:
+                    scene_speaker_by_chunk[cid] = scene_spk
+            for cached_chunk in scene.get("audio_chunks") or []:
+                if isinstance(cached_chunk, dict) and "id" in cached_chunk:
+                    by_id[cached_chunk["id"]] = cached_chunk
+        for chunk in chunks:
+            saved = by_id.get(chunk["id"])
+            if saved:
+                for key in ("kind", "speaker_id", "speaker_gender", "age_group"):
+                    if key in saved:
+                        chunk[key] = saved[key]
+            else:
+                chunk.setdefault("kind", "dialogue" if chunk.get("dialogue") else "narration")
+                if chunk["kind"] in {"dialogue", "inner_thought"} and not chunk.get("speaker_id"):
+                    spk = self.chars.resolve_character(chunk.get("speaker_name")) if chunk.get("speaker_name") else None
+                    chunk["speaker_id"] = spk or scene_speaker_by_chunk.get(chunk["id"])
+                else:
+                    chunk.setdefault("speaker_id", None)
+                spk = chunk.get("speaker_id")
+                chunk["speaker_gender"] = self.chars.get_gender(spk) if spk else "unknown"
+                chunk["age_group"] = self.chars.get_age_group(spk) if spk else "unknown"
 
     @staticmethod
     def _scene_windows(compiled: List[Dict[str, Any]], timeline: Dict[str, Any]) -> Dict[int, tuple]:
@@ -535,6 +722,8 @@ class Studio:
             self.chars.set_reference_image(cid, os.path.relpath(ref, self.project.root).replace(os.sep, "/"))
             log(f"Ảnh mẫu {cid}: {ref}", "Casting")
         self.chars.save()
+        if candidates:
+            self._push_state("casting ảnh mẫu")
         if use_qa:
             self.ollama.unload_all()
 
@@ -553,9 +742,18 @@ class Studio:
             return fingerprint(scene["positive"], scene["negative"], scene["seed"],
                                [file_fingerprint(r) for r in scene["reference_images"]], settings)
 
-        def draw(scene: Dict[str, Any], attempt: int) -> None:
+        def draw(scene: Dict[str, Any], attempt: int, repair: Optional[Dict[str, Any]] = None) -> None:
             seed = scene["seed"] + attempt * 1009
-            images.generate(scene["positive"], scene["negative"], seed, image_path(scene), scene["reference_images"])
+            positive = scene["positive"]
+            negative = scene["negative"]
+            if repair:
+                add_pos = str(repair.get("add_positive_en") or "").strip()
+                add_neg = str(repair.get("add_negative_en") or "").strip()
+                if add_pos:
+                    positive = f"{positive}, {add_pos}"
+                if add_neg:
+                    negative = f"{negative}, {add_neg}"
+            images.generate(positive, negative, seed, image_path(scene), scene["reference_images"])
 
         todo = []
         fps: Dict[str, str] = {}
@@ -616,9 +814,10 @@ class Studio:
             log(f"Vẽ lại {len(retry)} ảnh chưa đạt: {[s['index'] for s in retry]}", "QA")
             for scene in retry:
                 rec = records[str(scene["index"])]
+                repair = (rec.get("qa") or {}).get("repair_directives")
                 rec["attempt"] += 1
                 try:
-                    draw(scene, rec["attempt"])
+                    draw(scene, rec["attempt"], repair=repair)
                     rec["qa"] = None
                 except Exception as exc:
                     log(f"Vẽ lại cảnh {scene['index']} lỗi: {exc}", "QA")
@@ -682,31 +881,94 @@ class Studio:
         else:
             chosen = self._choose_motion(compiled, durations)
 
-        # Thoại: cảnh có người nói đang ở một mình trong khung -> S2V nhép miệng.
+        # Thoại: cảnh có người nói đang ở một mình trong khung -> S2V nhép miệng (track riêng từng speaker).
         lipsync = bool(mcfg.get("lipsync", True)) and motion.s2v_ready and timeline and chunks and audio_wav
         windows = self._scene_windows(compiled, timeline) if timeline else {}
         dialogue_ids = {c["id"] for c in (chunks or []) if c.get("dialogue")}
-        times = {c["id"]: (c["start_ms"], c["end_ms"]) for c in (timeline or {}).get("chunks", [])}
+        timeline_chunks = (timeline or {}).get("chunks", [])
+        times = {c["id"]: (c["start_ms"], c["end_ms"]) for c in timeline_chunks}
+        has_speaker_tracks = any(c.get("speaker_id") for c in timeline_chunks)
+
+        # Cài đặt continuity (endpoint FLF2V & reanchor từng clip)
+        ccfg = dict(mcfg.get("continuity") or {})
+        cont_enabled = bool(ccfg.get("enabled", False)) or bool(self.opt.get("continuation", False))
+        flf_enabled = bool(ccfg.get("first_last_frame", False)) or bool(self.opt.get("continuation", False))
+        default_reanchor = bool(ccfg.get("reanchor_each_clip", False)) or bool(self.opt.get("reanchor", False))
+        flf_node = str(ccfg.get("first_last_node") or "WanFirstLastFrameToVideo")
+
+        prev_index_map: Dict[int, Optional[int]] = {}
+        prev_idx: Optional[int] = None
+        for sc in compiled:
+            prev_index_map[sc["index"]] = prev_idx
+            prev_idx = sc["index"]
 
         self.free_gpu(keep="comfy")
         todo = []
         for index in chosen:
             scene = by_index[index]
             seconds = durations[index]
+            override = self.project.scene_override(number, index)
             speech: List[tuple] = []
+            use_speaker_track = False
             if lipsync and scene.get("speaker_id") and scene["meta"].get("population_mode") == "single":
-                speech = [times[i] for i in scene["chunk_ids"] if i in dialogue_ids and i in times]
+                if has_speaker_tracks:
+                    speech = speaker_intervals(
+                        timeline,
+                        speaker_id=scene["speaker_id"],
+                        window_ms=windows.get(index),
+                        kinds=("dialogue",),
+                    )
+                    use_speaker_track = bool(speech)
+                if not speech and not has_speaker_tracks:
+                    speech = [times[i] for i in scene["chunk_ids"] if i in dialogue_ids and i in times]
             mode = "s2v" if speech else "i2v"
             clip = os.path.join(work, "motion", f"scene_{index:04d}.mp4")
             img = state.get("images", {}).get(str(index), {})
+
+            shot_reanchor = bool(override["reanchor"]) if "reanchor" in override else default_reanchor
+            is_continuation = bool(override.get("continuation") or scene["meta"].get("continuation"))
+            p_idx = prev_index_map.get(index)
+            prev_image = os.path.join(work, "images", f"scene_{p_idx:04d}.png") if p_idx is not None else ""
+            cur_image = os.path.join(work, "images", f"scene_{index:04d}.png")
+            use_continuation = bool(
+                mode == "i2v"
+                and cont_enabled
+                and flf_enabled
+                and is_continuation
+                and prev_image
+                and os.path.exists(prev_image)
+                and os.path.exists(cur_image)
+            )
+            prev_fp = state.get("images", {}).get(str(p_idx), {}).get("fp") if use_continuation and p_idx is not None else None
+            continuity_fp = {
+                "enabled": cont_enabled,
+                "first_last_frame": flf_enabled,
+                "reanchor": shot_reanchor,
+                "first_last_node": flf_node,
+                "continuation": use_continuation,
+                "prev_fp": prev_fp,
+            }
+
             if mode == "s2v":
                 fp = fingerprint(img.get("fp"), img.get("attempt"), mode, scene.get("speech_prompt"), speech,
-                                 windows.get(index), timeline.get("audio_fp"), motion.s2v_fingerprint())
+                                 windows.get(index), timeline.get("audio_fp"), motion.s2v_fingerprint(),
+                                 use_speaker_track)
             else:
                 fp = fingerprint(img.get("fp"), img.get("attempt"), mode, scene.get("motion_beats") or scene["motion_prompt"],
-                                 motion.clips_needed(seconds), motion.settings_fingerprint())
+                                 motion.clips_needed(seconds), motion.settings_fingerprint(), continuity_fp)
             if "motion" in self.force or index in redo or records.get(str(index)) != fp or not os.path.exists(clip):
-                todo.append({"scene": scene, "clip": clip, "fp": fp, "mode": mode, "speech": speech, "seconds": seconds})
+                todo.append({
+                    "scene": scene,
+                    "clip": clip,
+                    "fp": fp,
+                    "mode": mode,
+                    "speech": speech,
+                    "use_speaker_track": use_speaker_track,
+                    "seconds": seconds,
+                    "reanchor": shot_reanchor,
+                    "use_continuation": use_continuation,
+                    "start_frame": prev_image if use_continuation else cur_image,
+                })
             else:
                 clips[index] = clip
         # Gom theo model: I2V trước, S2V sau (mỗi lần đổi model 14B phải nạp lại hàng chục GB).
@@ -723,12 +985,35 @@ class Studio:
             negative = scene.get("motion_negative", "")
             ok = False
             if task["mode"] == "s2v":
-                wav = self._speech_track(audio_wav, windows[scene["index"]], task["speech"],
-                                         os.path.join(work, "motion", f"speech_{scene['index']:04d}.wav"))
+                speech_wav = os.path.join(work, "motion", f"speech_{scene['index']:04d}.wav")
+                if task.get("use_speaker_track"):
+                    wav = extract_speaker_track(
+                        audio_wav,
+                        timeline,
+                        speaker_id=scene["speaker_id"],
+                        out_wav=speech_wav,
+                        window_ms=windows[scene["index"]],
+                        kinds=("dialogue",),
+                        target_sr=16000,
+                    )
+                else:
+                    wav = self._speech_track(audio_wav, windows[scene["index"]], task["speech"], speech_wav)
                 ok = motion.generate_s2v(image, wav, scene.get("speech_prompt") or scene["motion_prompt"], negative, scene["seed"], clip)
             if not ok:
-                ok = motion.generate_chain(image, scene.get("motion_beats") or [scene["motion_prompt"]], negative,
-                                           scene["seed"], task["seconds"], clip)
+                if task.get("use_continuation") and hasattr(motion, "generate_continuation"):
+                    ok = motion.generate_continuation(
+                        task["start_frame"], image, scene["motion_prompt"], negative, scene["seed"], clip
+                    )
+                elif task.get("reanchor"):
+                    ok = motion.generate_chain(
+                        image, scene.get("motion_beats") or [scene["motion_prompt"]], negative,
+                        scene["seed"], task["seconds"], clip, reanchor=True,
+                    )
+                else:
+                    ok = motion.generate_chain(
+                        image, scene.get("motion_beats") or [scene["motion_prompt"]], negative,
+                        scene["seed"], task["seconds"], clip,
+                    )
             if ok:
                 records[str(scene["index"])] = task["fp"]
                 clips[scene["index"]] = clip
@@ -758,7 +1043,7 @@ class Studio:
                     break
         return files[number % len(files)] if files else None
 
-    def _outputs(self, number, title, compiled, durations, timeline, state, work, clips=None) -> None:
+    def _outputs(self, number, title, compiled, durations, timeline, state, work, clips=None, suffix: str = "") -> None:
         clips = clips or {}
         records = state.get("images", {})
         rows = []
@@ -778,11 +1063,12 @@ class Studio:
                 }
             )
         out = self.project.output_dir
-        sheet = contact_sheet(rows, os.path.join(out, "storyboards", f"Chuong_{number:04d}.jpg"))
+        stem = f"Chuong_{number:04d}{suffix}"
+        sheet = contact_sheet(rows, os.path.join(out, "storyboards", f"{stem}.jpg"))
         cover = next((r["image"] for r in rows if r["image"] and os.path.exists(r["image"]) and not r["qa_failed"]
                       and any(s["index"] == r["index"] and s["meta"]["population_mode"] == "single" for s in compiled)), None)
-        thumbnail(cover or (rows[0]["image"] if rows else ""), title, os.path.join(out, "thumbnails", f"Chuong_{number:04d}.jpg"))
-        report = write_report(os.path.join(out, "reports", f"Chuong_{number:04d}.md"), number, title, timeline, rows,
+        thumbnail(cover or (rows[0]["image"] if rows else ""), title, os.path.join(out, "thumbnails", f"{stem}.jpg"))
+        report = write_report(os.path.join(out, "reports", f"{stem}.md"), number, title, timeline, rows,
                               getattr(self, "chapter_notes", []))
         if self.cfg.get("upload", {}).get("upload_storyboards", True):
             for path in (sheet, report):
@@ -833,3 +1119,4 @@ class Studio:
                 for number, _ in group:
                     freed = self.project.mark_done(number, {"episode": episode_no, "file": name, "drive_folder": self.drive_folder})
                     log(f"Chương {number}: đã lên Drive, đánh dấu .done, xóa {freed / 1e9:.1f} GB file trung gian.", "Dọn dẹp")
+                self._push_state(f"xong tập {episode_no}")

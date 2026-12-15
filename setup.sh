@@ -7,9 +7,24 @@
 set -Eeuo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNTIME_DIR="${AI_STUDIO_HOME:-/workspace/ai-video-studio-runtime}"
 
 bash "${PROJECT_DIR}/pod/setup_pod.sh" "$@"
+
+ENV_SH=""
+for candidate in \
+  "${AI_STUDIO_HOME:-}/env.sh" \
+  "${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}/env.sh" \
+  "/workspace/ai-video-studio-runtime/env.sh"; do
+  if [[ -n "${candidate}" && -f "${candidate}" ]]; then
+    ENV_SH="${candidate}"
+    break
+  fi
+done
+if [[ -n "${ENV_SH}" ]]; then
+  # shellcheck disable=SC1090
+  source "${ENV_SH}"
+fi
+RUNTIME_DIR="${AI_STUDIO_HOME:-${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}}"
 
 if [[ "${AUTO_RUN:-1}" != "1" ]]; then
   echo "[INFO] AUTO_RUN=0: đã cài xong, chưa chạy dự án."

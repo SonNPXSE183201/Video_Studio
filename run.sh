@@ -5,14 +5,24 @@
 set -Eeuo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNTIME_DIR="${AI_STUDIO_HOME:-/workspace/ai-video-studio-runtime}"
 
-if [[ ! -f "${RUNTIME_DIR}/env.sh" ]]; then
+ENV_SH=""
+for candidate in \
+  "${AI_STUDIO_HOME:-}/env.sh" \
+  "${AI_STUDIO_LOCAL_HOME:-/opt/ai-video-studio-runtime}/env.sh" \
+  "/workspace/ai-video-studio-runtime/env.sh"; do
+  if [[ -n "${candidate}" && -f "${candidate}" ]]; then
+    ENV_SH="${candidate}"
+    break
+  fi
+done
+
+if [[ -z "${ENV_SH}" ]]; then
   echo "Chưa cài runtime. Hãy chạy: bash ${PROJECT_DIR}/setup.sh" >&2
   exit 1
 fi
 # shellcheck disable=SC1090
-source "${RUNTIME_DIR}/env.sh"
+source "${ENV_SH}"
 
 case "${1:-}" in
   run|redo|analyze)

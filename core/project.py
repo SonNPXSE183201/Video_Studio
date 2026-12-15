@@ -1,4 +1,5 @@
 """Mỗi bộ truyện là một dự án độc lập trong projects/<slug>/."""
+import fnmatch
 import os
 import re
 import shutil
@@ -26,11 +27,13 @@ DEFAULT_SERIES: Dict[str, Any] = {
     "genre": "auto",
     "themes": "auto",
     "genre_by_chapter": {},
-    "art_style": "auto",
+    "art_style": "donghua_3d",
     "setting_en": "",
     "era_en": "",
     "analysis_note": "",
     "voice": {
+        "mode": "",                # để trống = dùng settings.yaml (per_character) | single | per_character
+        "overrides": {},
         "ref_audio": "assets/voices/default.wav",
         "ref_text": "assets/voices/default.txt",
     },
@@ -58,6 +61,113 @@ def chapter_number(path: str, fallback: int) -> int:
     return int(match.group()) if match else fallback
 
 
+# Quy tắc lọc trạng thái bền vững cho rclone (`--filter`), áp dụng theo thứ tự (khớp đầu tiên thắng).
+# Chỉ đồng bộ bible JSON, ảnh tham chiếu (nhân vật/trang phục/địa điểm/đạo cụ), voice map,
+# series.yaml/json, glossary, dấu `.done` và tóm tắt chương; TUYỆT ĐỐI không đồng bộ file nặng.
+STATE_RCLONE_FILTERS: Tuple[str, ...] = (
+    "- *.tmp",
+    "- *.part",
+    "- *.uploaded",
+    "- *.mp4",
+    "- *.mkv",
+    "- *.mov",
+    "- *.avi",
+    "- /work/_cache/**",
+    "- /work/ch*/images/**",
+    "- /work/ch*/motion/**",
+    "- /work/ch*/audio/**",
+    "- /work/ch*/render/**",
+    "- /output/**",
+    "- /logs/**",
+    "- /chapters/**",
+    "+ /series.yaml",
+    "+ /series.json",
+    "+ /overrides.yaml",
+    "+ /voice_map.json",
+    "+ /bible/**",
+    "+ /refs/**",
+    "+ /voice/**",
+    "+ /work/episodes.json",
+    "+ /work/summaries.json",
+    "+ /work/chapter_summaries.json",
+    "+ /work/ch*/.done",
+    "+ /work/ch*/state.json",
+    "+ /work/ch*/scenes.json",
+    "+ /work/ch*/prompts.json",
+    "+ /work/ch*/summary.json",
+    "+ /work/ch*/summary.txt",
+    "+ /work/ch*/chapter_summary.json",
+    "- **",
+)
+
+_HEAVY_EXTENSIONS = (".tmp", ".part", ".uploaded", ".mp4", ".mkv", ".mov", ".avi")
+_ROOT_STATE_FILES = frozenset({"series.yaml", "series.json", "overrides.yaml", "voice_map.json"})
+_WORK_ROOT_STATE_FILES = frozenset({"episodes.json", "summaries.json", "chapter_summaries.json"})
+_CHAPTER_STATE_FILES = frozenset({
+    ".done",
+    "state.json",
+    "scenes.json",
+    "prompts.json",
+    "summary.json",
+    "summary.txt",
+    "chapter_summary.json",
+})
+_HEAVY_TOP_DIRS = frozenset({"output", "logs", "chapters"})
+_HEAVY_CHAPTER_SUBDIRS = frozenset({"images", "motion", "audio", "render"})
+
+
+def state_rclone_filters() -> List[str]:
+    """Danh sách quy tắc `--filter` của rclone để đồng bộ trạng thái bền vững lên/từ Drive."""
+    return list(STATE_RCLONE_FILTERS)
+
+
+def is_persistent_state_path(rel_path: str) -> bool:
+    """Kiểm tra một đường dẫn tương đối trong thư mục dự án có thuộc trạng thái bền vững không."""
+    norm = str(rel_path or "").replace("\\", "/").lstrip("/")
+    if not norm or norm.endswith("/"):
+        return False
+    lower = norm.lower()
+    if lower.endswith(_HEAVY_EXTENSIONS):
+        return False
+    parts = norm.split("/")
+    top = parts[0]
+    if top in _HEAVY_TOP_DIRS:
+        return False
+    if len(parts) == 1:
+        return top in _ROOT_STATE_FILES
+    if top in ("bible", "refs", "voice"):
+        return True
+    if top == "work":
+        if len(parts) == 2:
+            return parts[1] in _WORK_ROOT_STATE_FILES
+        if len(parts) == 3 and fnmatch.fnmatch(parts[1], "ch*"):
+            return parts[2] in _CHAPTER_STATE_FILES
+    return False
+
+
+def list_persistent_state_paths(project_dir: str) -> List[str]:
+    """Liệt kê tất cả file trạng thái bền vững hiện có trong `project_dir` (đường dẫn tương đối `/`)."""
+    if not project_dir or not os.path.isdir(project_dir):
+        return []
+    result: List[str] = []
+    for root, dirs, files in os.walk(project_dir):
+        rel_root = os.path.relpath(root, project_dir).replace("\\", "/")
+        if rel_root == ".":
+            dirs[:] = sorted(d for d in dirs if d not in _HEAVY_TOP_DIRS)
+        elif rel_root == "work":
+            dirs[:] = sorted(d for d in dirs if d != "_cache")
+        elif rel_root.startswith("work/") and "/" not in rel_root[5:]:
+            dirs[:] = sorted(d for d in dirs if d not in _HEAVY_CHAPTER_SUBDIRS)
+        else:
+            dirs.sort()
+        for fname in sorted(files):
+            rel = fname if rel_root == "." else f"{rel_root}/{fname}"
+            if is_persistent_state_path(rel):
+                result.append(rel)
+    result.sort()
+    return result
+
+
 class Project:
     def __init__(self, projects_dir: str, name: str):
         self.slug = slugify(name)
@@ -73,14 +183,22 @@ class Project:
         self.overrides_path = os.path.join(self.root, "overrides.yaml")
         self.characters_path = os.path.join(self.bible_dir, "characters.json")
         self.locations_path = os.path.join(self.bible_dir, "locations.json")
+        self.props_path = os.path.join(self.bible_dir, "props.json")
         self.glossary_path = os.path.join(self.bible_dir, "glossary.json")
+        self.voice_map_path = os.path.join(self.bible_dir, "voice_map.json")
+        self.summaries_path = os.path.join(self.bible_dir, "summaries.json")
         self.episodes_state_path = os.path.join(self.work_dir, "episodes.json")
 
     # ------------------------------------------------------------------ setup
     def exists(self) -> bool:
         return os.path.isdir(self.root)
 
-    def create(self, title: str, import_from: Optional[str] = None) -> List[str]:
+    def create(
+        self,
+        title: str,
+        import_from: Optional[str] = None,
+        default_art_style: Optional[str] = None,
+    ) -> List[str]:
         for path in (
             self.chapters_dir,
             self.bible_dir,
@@ -93,7 +211,10 @@ class Project:
             os.makedirs(path, exist_ok=True)
         if not os.path.exists(self.series_path):
             series = dict(DEFAULT_SERIES)
+            series["voice"] = dict(DEFAULT_SERIES["voice"])
             series["title"] = title
+            if default_art_style:
+                series["art_style"] = default_art_style
             write_yaml(self.series_path, series, SERIES_HEADER)
         if not os.path.exists(self.overrides_path):
             with open(self.overrides_path, "w", encoding="utf-8") as handle:
@@ -178,6 +299,9 @@ class Project:
     def chapter_video_path(self, chapter: int) -> str:
         return os.path.join(self.output_dir, "chapters", f"Chuong_{chapter:04d}.mp4")
 
+    def chapter_pilot_video_path(self, chapter: int) -> str:
+        return os.path.join(self.output_dir, "chapters", f"Chuong_{chapter:04d}_pilot.mp4")
+
     # ------------------------------------------------------------ .done
     def done_marker(self, chapter: int) -> str:
         return os.path.join(self.work_dir, f"ch{chapter:04d}", ".done")
@@ -208,3 +332,26 @@ class Project:
         os.makedirs(folder, exist_ok=True)
         write_json(self.done_marker(chapter), {**info, "done_at": time.strftime("%Y-%m-%d %H:%M:%S")})
         return freed
+
+    # ------------------------------------------------------ persistent state
+    def state_rclone_filters(self) -> List[str]:
+        """Quy tắc lọc rclone cho trạng thái bền vững của dự án."""
+        return state_rclone_filters()
+
+    def persistent_state_paths(self) -> List[str]:
+        """Đường dẫn tương đối (`/`) các file trạng thái bền vững hiện có trong dự án."""
+        return list_persistent_state_paths(self.root)
+
+    def persistent_state_files(self) -> List[str]:
+        """Đường dẫn tuyệt đối các file trạng thái bền vững hiện có trong dự án."""
+        return [os.path.join(self.root, rel) for rel in self.persistent_state_paths()]
+
+    def persistent_state_size_bytes(self) -> int:
+        """Tổng dung lượng (byte) của các file trạng thái bền vững."""
+        total = 0
+        for path in self.persistent_state_files():
+            try:
+                total += os.path.getsize(path)
+            except OSError:
+                pass
+        return total

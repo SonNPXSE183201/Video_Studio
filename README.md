@@ -1,29 +1,29 @@
 # 🎬 AI Video Studio
 
-Biến chương truyện chữ tiếng Việt thành video hoàn chỉnh như một bộ phim:
-- giọng đọc AI clone, nhân vật nhép miệng khi thoại;
-- ảnh đúng nhân vật, bối cảnh và sự kiện của chương;
-- mọi cảnh đều chuyển động;
-- phụ đề và nhạc nền;
-- ghép tập và đẩy lên Google Drive.
+Biến chương truyện chữ tiếng Việt (tiên hiệp, tu tiên, trọng sinh, hệ thống...) thành video phong cách **donghua 3D Trung Quốc điện ảnh** hoàn chỉnh:
+- phong cách vẽ mặc định **`donghua_3d`** (da sứ PBR, hán phục thêu kim tuyến, trâm ngọc pha lê như *Thế Giới Hoàn Mỹ / Đấu La Đại Lục*; vẫn giữ `anime_cn`, `3d_donghua`, `cinematic_realistic`, `ink_painting`);
+- giọng đọc **VieNeu-TTS v3 Turbo (48 kHz)** với narrator mặc định **Ngọc Huyền** và chế độ **khóa giọng riêng từng nhân vật** (`per_character`) trong Story Bible (OmniVoice làm dự phòng);
+- giữ đồng nhất **nhân vật, trang phục theo chương, địa điểm, đạo cụ** qua tối đa 3 ảnh tham chiếu (mặt → trang phục → bối cảnh) và nhép miệng S2V tách riêng track người nói;
+- hỗ trợ **pod chỉ dùng Container Disk** (không cần network volume): trạng thái bền vững (`bible`, `refs`, voice map, `.done`, tóm tắt chương) tự động đồng bộ qua Google Drive (`_state/`);
+- **chế độ pilot (`--max-scenes N`)**: dựng thử trọn luồng N cảnh đầu mỗi chương (`Chuong_0001_pilot.mp4`), upload thẳng lên Drive mà không đánh dấu `.done`.
 
 Chạy hoàn toàn bằng terminal trên RunPod.
 
-**Bạn chỉ cần thả file chương `.txt` vào, tool tự làm phần còn lại.**
+**Bạn chỉ cần thả file chương `.txt` vào (hoặc cấu hình kéo từ Drive), tool tự làm phần còn lại.**
 
 ## Quy trình tự động
 
 | Bước | Tool làm gì | Tự kiểm tra |
 |---|---|---|
-| Phân tích bộ truyện | LLM đọc 3 chương đầu, chọn **thể loại + chủ đề + thời đại + phong cách vẽ**, ghi vào `series.yaml` | dùng từ khóa nếu LLM lỗi |
-| Story Bible | Quét **nhân vật** (ngoại hình cố định, trang phục theo chương) và **địa điểm** | gộp bí danh, không ghi đè ngoại hình đã ổn định |
-| Đạo diễn | Chia cảnh khoảng 10 giây như phim. LLM mô tả **sự kiện, đồ vật, tương tác** trong chương, 2–4 nhịp hành động mỗi cảnh, ai đang nói, góc máy đa dạng | thử lại lô nhỏ hơn; cảnh lỗi được ghi trong báo cáo |
-| Giọng đọc | Chuẩn hóa văn bản (số, %, Lv, 【】, từ mượn), chia đoạn ≤160 ký tự, OmniVoice seed cố định, nhịp nghỉ theo dấu câu | **PhoWhisper nghe lại**; sai > 15% thì đọc lại (tối đa 3 lần) |
-| Casting | Vẽ 3 ảnh chân dung cho nhân vật quan trọng; model thị giác chọn ảnh tốt nhất làm ảnh mẫu | — |
-| Vẽ ảnh | **Qwen-Image-Edit** vẽ mọi cảnh (một model, không phải nạp lại), giữ mặt nhân vật theo ảnh mẫu. Qwen-Image và SDXL làm dự phòng | **model thị giác kiểm** số người, sai thời đại, dị dạng, chữ; lỗi thì vẽ lại |
-| Chuyển động | **Mọi cảnh** đều chuyển động bằng Wan 2.2: nhiều clip nối tiếp theo các nhịp hành động. Cảnh nhân vật nói thoại dùng **Wan 2.2 S2V nhép miệng**. Model tự chọn theo VRAM/RAM của pod | clip lỗi thì lùi về I2V, cuối cùng là Ken Burns |
-| Dựng phim | Crossfade, phụ đề 2 dòng, watermark, nhạc nền tự nhỏ đi khi có lời, chuẩn âm lượng −16 LUFS | hình và tiếng khớp tuyệt đối theo timeline |
-| Đóng gói | Ghép tập (mặc định 10 chương), upload vào thư mục Drive riêng của từng bộ truyện, đánh dấu `.done` và dọn file | upload lỗi thì giữ file, lần sau thử lại |
+| Đồng bộ state đầu phiên | Kéo trạng thái bền vững từ Google Drive (`AI_Video_Studio/<Tên truyện>/_state/`) và nạp lại Story Bible / ảnh mẫu / `.done` | bỏ qua khi chạy lần đầu hoặc dùng `--no-state-sync` |
+| Phân tích bộ truyện | LLM đọc 3 chương đầu, chọn **thể loại + chủ đề + thời đại**, bộ truyện mới mặc định phong cách **`donghua_3d`**, ghi vào `series.yaml` | dùng từ khóa nếu LLM lỗi |
+| Story Bible & phân vai thoại | Quét **nhân vật** (ngoại hình cố định, tuổi, vai trò, trang phục theo chương), **địa điểm**, **đạo cụ (`props.json`)**; gắn `speaker_id` & `kind` cho từng chunk thoại/suy nghĩ/hệ thống | gộp bí danh, giữ ngoại hình ổn định, tóm tắt liên chương (`chapter_summaries.json`) |
+| Đạo diễn | Chia cảnh ~10 giây như phim, cắt cảnh theo lượt thoại / chuyển thời gian / chuyển địa điểm; 2–4 nhịp hành động mỗi cảnh, luân phiên góc máy rộng/trung/cận | thử lại lô nhỏ hơn; cảnh lỗi được ghi trong báo cáo |
+| Giọng đọc | **VieNeu-TTS v3 Turbo** chạy trong `/opt/vieneu-venv` (48 kHz): narrator **Ngọc Huyền**, tự khóa preset thật theo `(giới tính, tuổi, vai trò)` cho nhân vật chính/phụ (`per_character`), hoặc dùng `--voice-mode single` | **PhoWhisper nghe lại** theo lô, bỏ qua tên riêng Hán-Việt & glossary; sai > 15% thì đọc lại (tối đa 3 lần) |
+| Casting | Vẽ 3 ảnh chân dung cho nhân vật quan trọng; model thị giác chọn ảnh tốt nhất làm ảnh mẫu rồi đẩy ngay lên Drive `_state/` | — |
+| Vẽ ảnh | **Qwen-Image-Edit** nhận tối đa **3 ảnh tham chiếu theo thứ tự** (1: mặt nhân vật, 2: trang phục chương, 3: địa điểm) | **model thị giác kiểm** đa ảnh (so với ảnh mẫu), trả chỉ dẫn sửa prompt (`repair_directives`) và vẽ lại nếu lỗi |
+| Chuyển động | **Mọi cảnh** đều chuyển động bằng Wan 2.2 (tùy chọn nối tiếp FLF2V `--continuation` hoặc neo lại ảnh gốc `--reanchor`). Cảnh nhân vật nói thoại một mình dùng **Wan 2.2 S2V** với track audio tách đúng một người nói (16 kHz) | clip lỗi lùi về I2V, cuối cùng là Ken Burns; xuất `.manifest.json` tái lập |
+| Dựng phim & đóng gói | Crossfade, phụ đề 2 dòng, watermark, nhạc nền tự nhỏ đi khi có lời, chuẩn âm lượng −16 LUFS; ghép tập và đẩy lên Drive, đồng bộ `_state/` sau mỗi chương và cuối phiên | chế độ pilot xuất `Chuong_XXXX_pilot.mp4` không đánh dấu `.done` |
 
 Mỗi bước có cache riêng: chạy lại chỉ làm phần đã thay đổi. Pod tắt giữa chừng thì lần chạy sau làm tiếp từ chỗ dừng.
 
@@ -64,63 +64,71 @@ genre_by_chapter:
 
 > Hướng dẫn đầy đủ (chọn GPU, tài khoản mới, Stop/Start, sự cố, số đo thực tế): **[docs/HUONG_DAN_RUNPOD.md](docs/HUONG_DAN_RUNPOD.md)**
 
-### 1. Tạo pod
+### 1. Tạo pod (chỉ cần Container Disk — không bắt buộc Network Volume)
 - Template **PyTorch 2.8, CUDA 12.8.1**.
-- **Container disk 200 GB**: setup chép model hay dùng sang ổ này để đọc nhanh.
-- Volume gắn tại `/workspace`. Volume Global hoặc Network đều được.
-- GPU có NVENC, **RAM ≥ 40 GB** để dùng Wan 14B + nhép miệng. Gợi ý: A40 (rẻ nhất), RTX PRO 4500 SE, L40S (tự lên mức "cao"), RTX PRO 6000 (mức "tối đa"). Bảng chi tiết: mục 2 trong hướng dẫn.
+- **Container disk ≥ 250 GB** (không cần gắn volume `/workspace` để tiết kiệm phí lưu trữ; tool tự cảnh báo khi ổ trống `< 60 GB`). Nếu có gắn volume `/workspace`, setup vẫn tự nhận diện và tận dụng làm cache như trước.
+- Có thể truyền `rclone.conf` qua biến môi trường `RCLONE_CONF_B64` (base64) hoặc đặt vào `/root/AI_Video_Studio/rclone.conf` / `/workspace/rclone.conf`.
+- GPU có NVENC, **RAM ≥ 40 GB** để dùng Wan 14B + nhép miệng. Gợi ý: A40, RTX PRO 4500 SE, L40S (tự lên mức "cao"), RTX PRO 6000 (mức "tối đa").
 - Tool **tự phát hiện VRAM/RAM** rồi chọn model: pod mạnh dùng Wan 14B + nhép miệng; pod yếu tự lùi về Wan 5B và bỏ nhép miệng.
 
-### 2. Cài đặt: chạy lại đúng lệnh này sau mỗi lần Start pod
+### 2. Cài đặt (pod mới hoặc sau mỗi lần bật pod)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/SonNPXSE183201/Video_Studio/main/pod/bootstrap.sh | bash
 cd /root/AI_Video_Studio
 bash run.sh check
+bash run.sh voices    # kiểm tra danh sách preset VieNeu thật (có Ngọc Huyền)
 ```
-- Lần đầu khoảng 40–60 phút, chủ yếu để tải khoảng 150 GB model vào volume.
-- Những lần sau khoảng 10–20 phút: không tải lại, chỉ cài Python và chép model sang ổ nhanh.
+- Setup cài tự động venv cô lập `/opt/vieneu-venv` cho VieNeu-TTS v3 Turbo (48 kHz) song song với `ComfyUI` và `Ollama`, tải model đa luồng qua `hf_transfer` và bỏ qua file đã có.
 
-### 3. Google Drive
-1. Đặt `rclone.conf` (remote tên `gdrive`) vào `/workspace/rclone.conf`.
-2. Mọi thứ được upload vào thư mục Drive có ID ghi trong `config/settings.yaml > upload.root_folder_id`.
-3. Mỗi bộ truyện tự có một thư mục con mang tên truyện:
-   - `<Tên truyện>/`: video tập (ghép 10 chương).
-   - `<Tên truyện>/review/`: storyboard và báo cáo lỗi từng chương.
-   - `<Tên truyện>/chapters/`: video từng chương (chỉ khi bật `upload_chapters`).
-4. Thử kết nối: `bash run.sh drive <du_an>`.
-5. Tập đã lên Drive thì các chương của tập được đánh dấu **`.done`**, file nặng bị xóa (~1 GB/chương), và lần chạy sau tự bỏ qua. Muốn làm lại: `--force done`.
+### 3. Google Drive & đồng bộ trạng thái bền vững (`_state/`)
+1. Đặt `rclone.conf` (remote tên `gdrive`) vào `/root/AI_Video_Studio/rclone.conf` (hoặc `/workspace/rclone.conf`, hoặc truyền `RCLONE_CONF_B64`).
+2. Mọi dữ liệu được đưa vào thư mục gốc **"Dự án truyện"** (`upload.root_folder_id: "1zhjUmFAQ8lqrx_0pgXdAG_45G7kssl7i"`), bên trong thư mục tổng **`AI_Video_Studio/`**, mỗi bộ truyện một thư mục con:
+   - `AI_Video_Studio/<Tên truyện>/`: video tập (ghép 10 chương).
+   - `AI_Video_Studio/<Tên truyện>/chapters/`: video từng chương (khi bật `upload_chapters`) và **video chạy thử pilot** (`Chuong_0001_pilot.mp4`).
+   - `AI_Video_Studio/<Tên truyện>/review/`: storyboard và báo cáo lỗi từng chương.
+   - `AI_Video_Studio/<Tên truyện>/_state/`: **trạng thái bền vững** (Story Bible `characters.json`, `locations.json`, `props.json`, `chapter_summaries.json`, `glossary.json`, ảnh mẫu `refs/`, `series.yaml`, `overrides.yaml`, dấu `.done`, `episodes.json` — không bao gồm file trung gian nặng).
+3. Khi chạy `run`, tool tự **`pull_state`** lúc mở phiên và **`push_state`** sau khi khóa giọng/casting ảnh mẫu, sau mỗi chương, sau khi ghép tập và trong khối `finally` trước khi tắt pod.
+4. Thử kết nối: `bash run.sh drive <du_an>`. Đồng bộ tay: `bash run.sh sync <du_an> pull` / `push`.
 
-### 4. Làm phim
+### 4. Chạy thử Pilot & sản xuất toàn bộ
 ```bash
-bash run.sh new "Ten Bo Truyen" --from /workspace/upload     # tạo dự án, nhập các file chương .txt
-bash run.sh run ten_bo_truyen --chapters 1 --until images     # xem thử ảnh chương 1 trước
-nohup bash run.sh run ten_bo_truyen --stop-pod > /workspace/run.log 2>&1 &   # chạy hết, xong tự tắt pod (qua RunPod API)
-tail -f /workspace/run.log
+bash run.sh new "Ten Bo Truyen" --from /root/upload                   # tạo dự án (mặc định donghua_3d)
+bash run.sh run ten_bo_truyen --chapters 1 --max-scenes 3             # PILOT: dựng trọn luồng 3 cảnh đầu -> Chuong_0001_pilot.mp4 + upload Drive, KHÔNG .done
+nohup bash run.sh run ten_bo_truyen --stop-pod > /root/run.log 2>&1 & # chạy full, tự push _state và tắt pod khi xong
+tail -f /root/run.log
 ```
 
 ### Xem tool đang làm gì
-Mở **Jupyter Lab** của pod → `workspace/video_studio_projects/<du_an>/`. Nháy đúp để xem ảnh, clip và nghe giọng đọc ngay trong trình duyệt:
+Mở **Jupyter Lab** của pod → `root/AI_Video_Studio/projects/<du_an>/` (hoặc `workspace/video_studio_projects/<du_an>/` nếu gắn volume). Nháy đúp để xem ảnh, clip và nghe giọng đọc ngay trong trình duyệt:
 - `work/ch0001/images/`: ảnh từng cảnh.
-- `work/ch0001/motion/`: clip chuyển động.
-- `work/ch0001/audio/chapter.wav`: giọng đọc.
-- `output/`: video hoàn chỉnh, storyboard, báo cáo.
+- `work/ch0001/motion/`: clip chuyển động và `speech_*.wav` (16 kHz).
+- `work/ch0001/audio/chapter.wav` (hoặc `chapter_pilot_3.wav`): giọng đọc 48 kHz.
+- `output/`: video hoàn chỉnh (`Chuong_0001.mp4` / `Chuong_0001_pilot.mp4`), storyboard, báo cáo.
 
-Tiến độ: `bash run.sh status <du_an>` hoặc `tail -f /workspace/run.log`. Chi tiết: mục 6b trong [hướng dẫn](docs/HUONG_DAN_RUNPOD.md).
+Tiến độ: `bash run.sh status <du_an>` hoặc `tail -f /root/run.log`. Chi tiết: mục 6b trong [hướng dẫn](docs/HUONG_DAN_RUNPOD.md).
 
-**Thêm chương:** kéo file `.txt` vào `workspace/video_studio_projects/<du_an>/chapters/`. Lần chạy `run` sau tự làm các chương chưa xong.
+**Thêm chương:** kéo file `.txt` vào `projects/<du_an>/chapters/` (hoặc cấu hình `upload.chapters_folder` để tự kéo từ Drive). Lần chạy `run` sau tự làm các chương chưa xong.
 
 ### Lệnh thường dùng
 ```bash
-bash run.sh status ten_bo_truyen                          # tiến độ từng chương (XONG = đã .done)
-bash run.sh run ten_bo_truyen --chapters 1-3              # chỉ chạy chương 1-3
-bash run.sh run ten_bo_truyen --finish                    # ghép cả tập cuối chưa đủ chương
-bash run.sh run ten_bo_truyen --force audio               # làm lại một bước: direct,audio,images,motion,render,analyze,done
-bash run.sh redo ten_bo_truyen --ch 3 --scene 12 --stage image   # vẽ lại 1 cảnh
-bash run.sh voice ten_bo_truyen giong_moi.wav             # đổi giọng clone (kèm giong_moi.txt)
-bash run.sh drive ten_bo_truyen                           # thử upload Drive
-bash run.sh analyze ten_bo_truyen                         # nhận diện lại thể loại
-bash run.sh styles                                        # danh sách thể loại / chủ đề / phong cách vẽ
-bash run.sh check                                         # kiểm tra Ollama, ComfyUI, model, GPU
+bash run.sh status ten_bo_truyen                                       # tiến độ, số nhân vật/ảnh mẫu/khóa giọng/đạo cụ
+bash run.sh run ten_bo_truyen --chapters 1 --max-scenes 3              # pilot 3 cảnh đầu -> Chuong_0001_pilot.mp4 (không .done)
+bash run.sh run ten_bo_truyen --chapters 1-3                           # chỉ chạy chương 1-3
+bash run.sh run ten_bo_truyen --voice-mode single                      # đọc 1 giọng Ngọc Huyền (mặc định: per_character)
+bash run.sh run ten_bo_truyen --tts-backend omnivoice                  # chuyển sang OmniVoice dự phòng
+bash run.sh run ten_bo_truyen --no-state-sync                          # tắt pull/push _state với Drive (chạy offline)
+bash run.sh run ten_bo_truyen --continuation --reanchor                # bật FLF2V / neo lại ảnh gốc cho motion
+bash run.sh run ten_bo_truyen --finish                                 # ghép cả tập cuối chưa đủ chương
+bash run.sh run ten_bo_truyen --force audio                            # làm lại một bước: direct,audio,images,motion,render,analyze,done
+bash run.sh redo ten_bo_truyen --ch 3 --scene 12 --stage image         # vẽ lại 1 cảnh
+bash run.sh voices                                                     # xem danh sách preset giọng thật của VieNeu-TTS
+bash run.sh sync ten_bo_truyen pull [--chapters-folder input_chapters] # kéo _state (và chương nếu có) từ Drive về pod mới
+bash run.sh sync ten_bo_truyen push                                    # đẩy _state hiện tại lên Drive
+bash run.sh voice ten_bo_truyen giong_moi.wav                          # đổi giọng clone (chỉ dùng khi --tts-backend omnivoice)
+bash run.sh drive ten_bo_truyen                                        # thử upload Drive
+bash run.sh analyze ten_bo_truyen                                      # nhận diện lại thể loại
+bash run.sh styles                                                     # danh sách thể loại / chủ đề / phong cách vẽ (donghua_3d, anime_cn...)
+bash run.sh check                                                      # kiểm tra ổ container, Ollama, ComfyUI, VieNeu, model, GPU
 ```
 
 ## Cấu trúc thư mục
@@ -263,12 +271,13 @@ Muốn cố định cấu hình thì đặt `quality.auto: false`. Các ngưỡn
 
 ## Tùy chỉnh thường gặp
 
-- **Giọng đọc:** file wav 6–10 giây, sạch, không nhạc nền, kèm file `.txt` ghi đúng từng chữ. Dùng `new --voice` hoặc lệnh `voice`.
+- **Giọng đọc:** mặc định dùng **VieNeu-TTS v3 Turbo** (`Ngọc Huyền` narrator + `per_character` tự khóa preset theo nhân vật). Có thể đổi chế độ bằng `--voice-mode single` hoặc khai báo `voice.overrides` trong `series.yaml`. Nếu muốn clone giọng bằng OmniVoice, dùng `--tts-backend omnivoice` kèm file wav 6–10 giây qua lệnh `voice`.
+- **Phong cách vẽ:** bộ truyện mới mặc định `donghua_3d` (donghua tiên hiệp 3D). Có thể đổi `art_style` trong `series.yaml` sang `anime_cn`, `3d_donghua`, `cinematic_realistic`, hoặc `ink_painting`.
 - **Nhạc nền:** chép mp3 vào `assets/bgm/<mood>/`. Các mood theo thể loại: `epic_chinese`, `nostalgic`, `modern_drama`, `guzheng_drama`, `dark_tension`, `horror`, `electronic_epic`.
-- **Nhân vật vẽ sai:** sửa `bible/characters.json` hoặc thay `refs/<nhan_vat>/ref.png`, rồi chạy lại. Tool chỉ làm lại phần bị ảnh hưởng.
+- **Nhân vật / đạo cụ vẽ sai:** sửa `bible/characters.json`, `bible/props.json` hoặc thay ảnh trong `refs/`, rồi chạy lại (hoặc `sync <du_an> push`). Tool chỉ làm lại phần bị ảnh hưởng.
 - **Chi phí chuyển động:** trong `settings.yaml > motion`:
   - `coverage: ratio` + `ratio: 0.3`: chỉ một phần cảnh có chuyển động.
   - `lipsync: false`: tắt nhép miệng.
   - `model: wan22_5b`: dùng model nhẹ.
 
-Chạy test (không cần GPU): `python -m unittest discover -s tests -t .`
+Chạy test (không cần GPU): `python -m pytest -q tests`

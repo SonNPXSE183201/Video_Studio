@@ -328,14 +328,13 @@ class ImageGenerator:
 
     @staticmethod
     def _edit_prompt(positive: str, count: int) -> str:
-        if count == 1:
-            lead = "Create a new film frame. The person must have exactly the same face, hairstyle and identity as the person in image 1."
-        else:
-            lead = (
-                "Create a new film frame with two people: the person on the left is the person in "
-                "image 1 and the person on the right is the person in image 2, keeping their exact faces and identities."
-            )
-        return f"{lead} Scene: {positive}"
+        roles = [
+            "picture 1 = character identity and face; preserve identity and hairstyle",
+            "picture 2 = exact outfit and accessories; preserve garment design and colors",
+            "picture 3 = location and composition; preserve the environment cues",
+        ][:max(0, min(3, count))]
+        lead = "Use the supplied references with these roles: " + "; ".join(roles) + "."
+        return f"{lead} Create a new cinematic frame. Scene: {positive}"
 
     # ---------------------------------------------------------------- SDXL
     def _sdxl_graph(self, v: Dict[str, Any]) -> Dict[str, Any]:

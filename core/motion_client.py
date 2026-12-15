@@ -5,6 +5,7 @@
 - S2V: Wan 2.2 S2V 14B, nhân vật nhép miệng theo audio thoại (graph theo template chính thức
   video_wan2_2_14B_s2v của ComfyUI: WanSoundImageToVideo + WanSoundImageToVideoExtend).
 """
+import json
 import math
 import os
 import shutil
@@ -272,6 +273,7 @@ class MotionGenerator:
             name = self.comfy.upload_image(image_path)
             graph = self.build(name, prompt, negative, seed)
             self.comfy.run(graph, output_path, timeout=int(self.cfg.get("timeout_seconds", 1500)))
+            self.write_manifest(output_path, [image_path], seed, self.clip_seconds())
             return True
         except (ComfyError, Exception) as exc:
             log(f"Không tạo được clip: {exc}", "Motion")
@@ -282,7 +284,8 @@ class MotionGenerator:
         cap = int(self.cfg.get("max_clips_per_scene", 4))
         return max(1, min(cap, math.ceil(seconds / (self.clip_seconds() * slow) - 1e-6)))
 
-    def generate_chain(self, image_path: str, prompts: List[str], negative: str, seed: int, seconds: float, output_path: str) -> bool:
+    def generate_chain(self, image_path: str, prompts: List[str], negative: str, seed: int, seconds: float, output_path: str,
+                       reanchor: bool = False) -> bool:
         """Nhiều clip nối tiếp (clip sau bắt đầu từ khung cuối clip trước) đủ phủ 'seconds'."""
         if not self.ready:
             return False
@@ -297,7 +300,7 @@ class MotionGenerator:
             if not self.generate(start, prompts[min(k, len(prompts) - 1)], negative, seed + k * 7919, part):
                 break
             parts.append(part)
-            if k + 1 < count:
+            if k + 1 < count and not reanchor:
                 try:
                     start = self._last_frame(part, os.path.join(work, f"last_{k}.png"))
                 except ComfyError as exc:
@@ -311,6 +314,68 @@ class MotionGenerator:
             log(f"Không nối được clip: {exc}", "Motion")
             shutil.copyfile(parts[0], output_path)
         shutil.rmtree(work, ignore_errors=True)
+        self.write_manifest(output_path, [image_path], seed, seconds, mode="i2v_chain",
+                            extra={"clip_count": len(parts), "clip_seeds": [seed + i * 7919 for i in range(len(parts))],
+                                   "reanchored_each_clip": bool(reanchor)})
+        return True
+
+    def write_manifest(self, output_path: str, refs: List[str], seed: int, duration: float,
+                       mode: str = "i2v", extra: Optional[Dict[str, Any]] = None) -> str:
+        """Lưu metadata tái lập cho shot cạnh file video đầu ra."""
+        path = output_path + ".manifest.json"
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "refs": [os.path.abspath(ref) for ref in refs if ref],
+            "seed": int(seed),
+            "duration_seconds": float(duration),
+            "mode": mode,
+        }
+        if extra:
+            payload.update(extra)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+        return path
+
+    def build_first_last(self, start_name: str, end_name: str, prompt: str, negative: str,
+                         seed: int) -> Dict[str, Any]:
+        """Tạo graph Wan FLF2V; yêu cầu node ComfyUI tương ứng đã được cài."""
+        if self.model != "wan22_14b":
+            raise ComfyError("First-last-frame hiện chỉ hỗ trợ Wan 2.2 14B.")
+        graph = self.build(start_name, prompt, negative, seed, "wan22_14b")
+        section = self._section("wan22_14b")
+        continuity = self.cfg.get("continuity") or {}
+        first_last_node = str(
+            continuity.get("first_last_node") or section.get("first_last_node", "WanFirstLastFrameToVideo")
+        )
+        node = graph["16"]
+        node["class_type"] = first_last_node
+        node["inputs"].pop("start_image", None)
+        node["inputs"].update({"start_image": ["4", 0], "end_image": ["40", 0]})
+        graph["40"] = {"class_type": "LoadImage", "inputs": {"image": end_name}}
+        return graph
+
+    def generate_continuation(self, start_frame: str, end_frame: str, prompt: str, negative: str,
+                              seed: int, output_path: str) -> bool:
+        """Opt-in endpoint-conditioned continuation between two approved keyframes.
+
+        If the ComfyUI FLF node is unavailable or fails, falls back to I2V anchored on the
+        supplied start frame, preserving a usable shot instead of failing the render.
+        """
+        if not self.ready:
+            return False
+        try:
+            start_name = self.comfy.upload_image(start_frame)
+            end_name = self.comfy.upload_image(end_frame)
+            graph = self.build_first_last(start_name, end_name, prompt, negative, seed)
+            self.comfy.run(graph, output_path, timeout=int(self.cfg.get("timeout_seconds", 1500)))
+            mode = "first_last_frame"
+        except Exception as exc:
+            log(f"FLF2V chưa dùng được ({exc}); tiếp tục bằng keyframe đầu I2V.", "Motion")
+            if not self.generate(start_frame, prompt, negative, seed, output_path):
+                return False
+            mode = "i2v_continuation_fallback"
+        self.write_manifest(output_path, [start_frame, end_frame], seed, self.clip_seconds(), mode=mode)
         return True
 
     def generate_s2v(self, image_path: str, audio_path: str, prompt: str, negative: str, seed: int, output_path: str) -> bool:
@@ -329,6 +394,7 @@ class MotionGenerator:
             audio_name = self.comfy.upload_image(audio_path)
             graph = self.build_s2v(image_name, audio_name, prompt, negative, seed, chunks)
             self.comfy.run(graph, output_path, timeout=int(self.cfg.get("timeout_seconds", 1500)) * chunks)
+            self.write_manifest(output_path, [image_path, audio_path], seed, seconds, mode="s2v")
             return True
         except Exception as exc:
             log(f"Không tạo được clip nhép miệng: {exc}", "Motion")
