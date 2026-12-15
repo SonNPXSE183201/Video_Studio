@@ -43,6 +43,7 @@ class DriveSync:
         self.chapters_folder = str(cfg.get("chapters_folder") or "").strip()
         self.chapters_folder_id = str(cfg.get("chapters_folder_id") or "").strip()
         self.transfers = max(1, int(cfg.get("transfers", 8)))
+        self.cfg = dict(cfg)
 
     def _config(self) -> Optional[str]:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -90,11 +91,16 @@ class DriveSync:
             return [folder.rstrip("/")]
         return self.destination(f"{series_name}/{folder}")
 
-    def _run_rclone(self, cmd: List[str], label: str) -> int:
+    def _run_rclone(self, cmd: List[str], label: str, timeout: Optional[float] = None) -> int:
         log(label, "Drive")
         os.makedirs(os.path.dirname(self.log_file) or ".", exist_ok=True)
         with open(self.log_file, "a", encoding="utf-8") as handle:
-            result = subprocess.run(cmd, stdout=handle, stderr=subprocess.STDOUT)
+            try:
+                result = subprocess.run(cmd, stdout=handle, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # Drive giới hạn tốc độ (rateLimitExceeded): không chặn pipeline, lần đồng bộ sau thử lại.
+                log(f"rclone quá {timeout:.0f}s (Drive đang giới hạn tốc độ?) -> bỏ qua, sẽ thử lại sau.", "Drive")
+                return 124
         return result.returncode
 
     def upload(self, local_path: str, subfolder: str = "", delete_after: bool = False) -> bool:
@@ -143,7 +149,7 @@ class DriveSync:
             "--transfers", str(self.transfers),
             *self._filter_args(),
         ]
-        rc = self._run_rclone(cmd, f"Push state -> {dest[0]}")
+        rc = self._run_rclone(cmd, f"Push state -> {dest[0]}", timeout=float(self.cfg.get("state_timeout_s", 180)))
         if rc != 0:
             log(f"Push state thất bại (mã {rc}), xem {self.log_file}.", "Drive")
             return False
