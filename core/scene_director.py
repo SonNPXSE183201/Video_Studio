@@ -91,7 +91,7 @@ class SceneDirector:
             "Build a persistent bible of people, places, and recurring story-critical props. Reuse an existing id when a name or "
             "alias matches; resolve titles and nicknames to one identity. Do not invent facts the "
             "text contradicts, but when appearance is unstated, propose a plausible look that "
-            "fits the role, age and world, then keep it stable. Track important objects and spirit beasts. "
+            "fits the role and world (follow the world's apparent-age rules, not the literal age in years), then keep it stable. Track important objects and spirit beasts. "
             "Write visual descriptions in concise concrete English. Return strict JSON only.\n"
             + self._world_brief()
         )
