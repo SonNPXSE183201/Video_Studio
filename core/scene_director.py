@@ -863,6 +863,8 @@ class SceneDirector:
     @staticmethod
     def _is_mergeable_narration(shot: Dict[str, Any]) -> bool:
         meta = shot.get("meta") or {}
+        if meta.get("external_director"):
+            return False
         role = str(meta.get("shot_role") or shot.get("shot_role") or "narration").strip().lower()
         if role != "narration":
             return False
@@ -963,6 +965,28 @@ class SceneDirector:
             stype = str(meta.get("shot_type") or "medium_shot").strip().lower()
             if stype not in cls.VALID_SHOTS:
                 stype = "medium_shot"
+
+            # Kịch bản đạo diễn ngoài đã được kiểm tra quy tắc đa dạng khung hình: giữ nguyên lựa chọn có chủ đích
+            # (chỉ tự luân phiên khi shot bị tách tự động vì vượt shot_max_seconds).
+            if meta.get("external_director") and not shot.get("sub_total"):
+                angle = str(meta.get("camera_angle") or "eye_level").strip().lower()
+                if angle not in cls.VALID_ANGLES:
+                    angle = "eye_level"
+                cam_move = str(meta.get("camera_motion_en") or "").strip() or cls.CAMERA_MOVES[idx % len(cls.CAMERA_MOVES)]
+                meta["shot_type"] = stype
+                meta["shot_size"] = stype
+                meta["camera_angle"] = angle
+                meta["camera_motion_en"] = cam_move
+                shot["meta"] = meta
+                history.append({
+                    "scene": sc_idx,
+                    "stype": stype,
+                    "chars": chars_key,
+                    "pose": pose_key,
+                    "angle": angle,
+                    "cam_move": cam_move,
+                })
+                continue
 
             if role == "dialogue" and speaker:
                 pool = ["medium_shot", "close_up"]
@@ -1548,7 +1572,7 @@ class SceneDirector:
             meta["outfits"] = meta_outfits
 
             location = self.locs.description(meta.get("location_id")) or meta.get("location_en", "")
-            location_state = self.locs.state_at(meta.get("location_id"), chapter)
+            location_state = str(meta.get("location_state_en") or "").strip() or self.locs.state_at(meta.get("location_id"), chapter)
             if location:
                 parts.append(f"setting: {location}")
             if location_state:
@@ -1649,7 +1673,7 @@ class SceneDirector:
                     "speech_prompt": speech_prompt,
                     "speaker_id": speaker,
                     "motion_negative": motion_negative,
-                    "motion_override": override.get("motion"),
+                    "motion_override": override.get("motion") if override.get("motion") is not None else meta.get("motion_override"),
                     "seed": int(fingerprint(chapter, sc_idx, scene["index"]), 16) % 2_147_483_000 + 1,
                 }
             )

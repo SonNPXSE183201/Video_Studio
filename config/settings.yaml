@@ -66,6 +66,7 @@ director:
   batch_size: 6                 # số cảnh mỗi lần gọi LLM
   max_visible_characters: 2
   allow_crowds: false
+  external_required: true       # true: bắt buộc có kịch bản đạo diễn ngoài hợp lệ, không tự lùi về Ollama
   auto_era: true                # truyện đô thị nhắc nhiều năm thuộc thập kỷ khác -> tự đổi preset chương đó
                                 # (bị tắt khi series.yaml có genre_by_chapter)
 

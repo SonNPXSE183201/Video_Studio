@@ -173,6 +173,7 @@ class Project:
         self.slug = slugify(name)
         self.root = os.path.join(projects_dir, self.slug)
         self.chapters_dir = os.path.join(self.root, "chapters")
+        self.director_dir = os.path.join(self.root, "director")
         self.bible_dir = os.path.join(self.root, "bible")
         self.refs_dir = os.path.join(self.root, "refs")
         self.work_dir = os.path.join(self.root, "work")
@@ -201,6 +202,7 @@ class Project:
     ) -> List[str]:
         for path in (
             self.chapters_dir,
+            self.director_dir,
             self.bible_dir,
             self.refs_dir,
             self.work_dir,
@@ -239,7 +241,7 @@ class Project:
         return imported
 
     def ensure_dirs(self) -> None:
-        for path in (self.bible_dir, self.refs_dir, self.work_dir, self.output_dir, self.logs_dir, self.cache_dir):
+        for path in (self.director_dir, self.bible_dir, self.refs_dir, self.work_dir, self.output_dir, self.logs_dir, self.cache_dir):
             os.makedirs(path, exist_ok=True)
 
     # ---------------------------------------------------------------- series
@@ -286,6 +288,55 @@ class Project:
         numbered = [(chapter_number(p, i + 1), p) for i, p in enumerate(sorted(files))]
         numbered.sort(key=lambda item: (item[0], item[1]))
         return numbered
+
+    def chapter_file(self, chapter: int) -> Optional[str]:
+        for number, path in self.chapter_files():
+            if number == int(chapter):
+                return path
+        return None
+
+    def director_script_path(self, chapter: int) -> str:
+        return os.path.join(self.director_dir, f"Chuong_{int(chapter):04d}.director.json")
+
+    def find_director_script(self, chapter: int, chapter_path: Optional[str] = None) -> Optional[str]:
+        """Tìm kịch bản đạo diễn ngoài theo thứ tự:
+        1) projects/<slug>/director/Chuong_XXXX.director.json
+        2) thư mục đầu vào chứa chương (cùng tên file hoặc Chuong_XXXX.director.json)
+        """
+        fname = f"Chuong_{int(chapter):04d}.director.json"
+        candidates: List[str] = [self.director_script_path(chapter)]
+        search_dirs: List[str] = []
+        if chapter_path:
+            stem_candidate = os.path.splitext(chapter_path)[0] + ".director.json"
+            candidates.append(stem_candidate)
+            ch_parent = os.path.dirname(os.path.abspath(chapter_path))
+            candidates.append(os.path.join(ch_parent, fname))
+            search_dirs.append(ch_parent)
+        chapters_abs = os.path.abspath(self.chapters_dir)
+        candidates.append(os.path.join(chapters_abs, fname))
+        if chapters_abs not in search_dirs:
+            search_dirs.append(chapters_abs)
+
+        seen = set()
+        for cand in candidates:
+            norm = os.path.normcase(os.path.abspath(cand))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            if os.path.isfile(cand):
+                return cand
+
+        # Dự phòng: tìm file *.director.json có cùng số chương trong thư mục đầu vào
+        for folder in search_dirs:
+            if not os.path.isdir(folder):
+                continue
+            for entry in sorted(os.listdir(folder)):
+                if not entry.lower().endswith(".director.json"):
+                    continue
+                full = os.path.join(folder, entry)
+                if os.path.isfile(full) and chapter_number(full, -1) == int(chapter):
+                    return full
+        return None
 
     def chapter_dir(self, chapter: int) -> str:
         path = os.path.join(self.work_dir, f"ch{chapter:04d}")

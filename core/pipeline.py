@@ -13,6 +13,7 @@ from core.audio_builder import AudioBuilder
 from core.audio_utils import extract_speaker_track, speaker_intervals
 from core.character_registry import CharacterRegistry
 from core.comfy_client import ComfyClient, ImageGenerator
+from core.director_script import convert_director_script, load_and_validate_director_script
 from core.drive_sync import DriveSync
 from core.hardware import DISK_WARN_GB, apply_quality, code_dir, detect, is_colab, warn_if_low_disk
 from core.image_qa import ImageQA
@@ -467,40 +468,105 @@ class Studio:
         # ---------------- 1. đạo diễn
         director = self.director()
         dcfg = self.cfg.get("director", {})
-        direct_fp = fingerprint(director.fingerprint("\n".join(paragraphs)), [c["display"] for c in chunks])
+        external_required = bool(dcfg.get("external_required", False))
         full_scenes_path = os.path.join(work, "scenes.json")
         scenes_path = (
             os.path.join(work, f"scenes_pilot_{self.max_scenes}.json")
             if self.pilot_mode
             else full_scenes_path
         )
-        full_cached = read_json(full_scenes_path)
-        cached = full_cached if (self.pilot_mode and full_cached and full_cached.get("fp") == direct_fp) else read_json(scenes_path)
-        if "direct" in self.force or not cached or cached.get("fp") != direct_fp:
-            self.require("ollama")
-            self.free_gpu(keep="ollama")
-            log("Quét Story Bible (nhân vật, địa điểm, đạo cụ)...", "Đạo diễn")
-            director.discover_bible(paragraphs, number)
-            director.attribute_audio_chunks(chunks, number)
-            scenes = SceneDirector.group_scenes(
-                chunks, int(dcfg.get("scene_target_chars", 230)), int(dcfg.get("scene_max_chars", 360))
+
+        script_path = self.project.find_director_script(number, path)
+        used_external = False
+        if script_path:
+            validation = load_and_validate_director_script(
+                script_path, paragraphs, chapter=number, chars=self.chars, locs=self.locs, props=self.props
             )
-            if self.pilot_mode and self.max_scenes:
-                total_scenes = len(scenes)
-                scenes = scenes[: self.max_scenes]
-                log(f"Chế độ pilot: chỉ đạo diễn {len(scenes)}/{total_scenes} cảnh đầu bằng {self.ollama.model}...", "Đạo diễn")
+            if validation.ok and validation.data is not None:
+                used_external = True
+                log(f"Dùng kịch bản đạo diễn ngoài: {script_path}", "Đạo diễn")
+                for warn in validation.warnings:
+                    log(warn, "Cảnh báo")
+                directed_full, script_chunks = convert_director_script(
+                    validation.data,
+                    paragraphs,
+                    chapter=number,
+                    chars=self.chars,
+                    locs=self.locs,
+                    props=self.props,
+                    tts_cfg=tts_cfg,
+                    glossary=self.project.load_glossary(),
+                )
+                chunks = script_chunks
+                script_fp = file_fingerprint(script_path)
+                direct_fp = fingerprint(
+                    "external_director_v1",
+                    script_fp,
+                    director.fingerprint("\n".join(paragraphs)),
+                    [c["display"] for c in chunks],
+                )
+                directed = directed_full[: self.max_scenes] if (self.pilot_mode and self.max_scenes) else directed_full
+                if self.pilot_mode and self.max_scenes:
+                    log(f"Chế độ pilot: dùng {len(directed)}/{len(directed_full)} cảnh đầu từ kịch bản ngoài.", "Đạo diễn")
+                full_cached = read_json(full_scenes_path)
+                cached = full_cached if (self.pilot_mode and full_cached and full_cached.get("fp") == direct_fp) else read_json(scenes_path)
+                if "direct" in self.force or not cached or cached.get("fp") != direct_fp:
+                    write_json(
+                        scenes_path,
+                        {
+                            "fp": direct_fp,
+                            "source": "external",
+                            "script_path": script_path,
+                            "script_fp": script_fp,
+                            "scenes": directed,
+                        },
+                    )
+                    state.pop("pilot_render_fp" if self.pilot_mode else "render_fp", None)
             else:
-                log(f"Phân {len(scenes)} cảnh, đạo diễn bằng {self.ollama.model}...", "Đạo diễn")
-            directed = director.direct(scenes, number)
-            write_json(scenes_path, {"fp": direct_fp, "scenes": directed})
-            self.ollama.unload_all()
-            state.pop("pilot_render_fp" if self.pilot_mode else "render_fp", None)
-        else:
-            directed = cached["scenes"]
-            if self.pilot_mode and self.max_scenes:
-                directed = directed[: self.max_scenes]
-            self._restore_chunk_attribution(chunks, directed)
-            log(f"Dùng phân cảnh đã có ({len(directed)} cảnh).", "Đạo diễn")
+                log(f"Kịch bản đạo diễn ngoài không hợp lệ ({script_path}):", "Cảnh báo")
+                for err in validation.errors:
+                    log(f"  - {err}", "Cảnh báo")
+                if external_required:
+                    raise RuntimeError(
+                        f"Kịch bản đạo diễn ngoài không hợp lệ ({script_path}) với director.external_required=true: "
+                        + "; ".join(validation.errors[:5])
+                    )
+                log("Quay lại dùng đạo diễn Ollama.", "Cảnh báo")
+        elif external_required:
+            raise RuntimeError(
+                f"Không tìm thấy kịch bản đạo diễn ngoài cho chương {number} "
+                f"(director.external_required=true; dự kiến tại {self.project.director_script_path(number)})."
+            )
+
+        if not used_external:
+            direct_fp = fingerprint(director.fingerprint("\n".join(paragraphs)), [c["display"] for c in chunks])
+            full_cached = read_json(full_scenes_path)
+            cached = full_cached if (self.pilot_mode and full_cached and full_cached.get("fp") == direct_fp) else read_json(scenes_path)
+            if "direct" in self.force or not cached or cached.get("fp") != direct_fp:
+                self.require("ollama")
+                self.free_gpu(keep="ollama")
+                log("Quét Story Bible (nhân vật, địa điểm, đạo cụ)...", "Đạo diễn")
+                director.discover_bible(paragraphs, number)
+                director.attribute_audio_chunks(chunks, number)
+                scenes = SceneDirector.group_scenes(
+                    chunks, int(dcfg.get("scene_target_chars", 230)), int(dcfg.get("scene_max_chars", 360))
+                )
+                if self.pilot_mode and self.max_scenes:
+                    total_scenes = len(scenes)
+                    scenes = scenes[: self.max_scenes]
+                    log(f"Chế độ pilot: chỉ đạo diễn {len(scenes)}/{total_scenes} cảnh đầu bằng {self.ollama.model}...", "Đạo diễn")
+                else:
+                    log(f"Phân {len(scenes)} cảnh, đạo diễn bằng {self.ollama.model}...", "Đạo diễn")
+                directed = director.direct(scenes, number)
+                write_json(scenes_path, {"fp": direct_fp, "scenes": directed})
+                self.ollama.unload_all()
+                state.pop("pilot_render_fp" if self.pilot_mode else "render_fp", None)
+            else:
+                directed = cached["scenes"]
+                if self.pilot_mode and self.max_scenes:
+                    directed = directed[: self.max_scenes]
+                self._restore_chunk_attribution(chunks, directed)
+                log(f"Dùng phân cảnh đã có ({len(directed)} cảnh).", "Đạo diễn")
         self.project.save_chapter_state(number, state)
         if self.until == "direct":
             return
@@ -1207,7 +1273,12 @@ class Studio:
             override = {**sc_ov, **sh_ov}
             speech: List[tuple] = []
             use_speaker_track = False
-            if lipsync and scene.get("speaker_id") and scene["meta"].get("population_mode") == "single":
+            if (
+                lipsync
+                and scene.get("speaker_id")
+                and scene["meta"].get("population_mode") == "single"
+                and scene["meta"].get("lipsync") is not False
+            ):
                 if has_speaker_tracks:
                     speech = speaker_intervals(
                         timeline,

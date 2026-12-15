@@ -131,12 +131,37 @@ bash run.sh redo ten_bo_truyen --ch 3 --scene 12 --stage image         # vẽ l�
 bash run.sh voices                                                     # xem danh sách preset giọng thật của VieNeu-TTS
 bash run.sh sync ten_bo_truyen pull [--chapters-folder input_chapters] # kéo _state (và chương nếu có) từ Drive về pod mới
 bash run.sh sync ten_bo_truyen push                                    # đẩy _state hiện tại lên Drive
+bash run.sh director-pack ten_bo_truyen --ch 1                         # xuất prompt pack cho LLM đạo diễn ngoài (agy)
+bash run.sh director-check ten_bo_truyen --ch 1                        # kiểm tra & thống kê Chuong_0001.director.json
 bash run.sh voice ten_bo_truyen giong_moi.wav                          # đổi giọng clone (chỉ dùng khi --tts-backend omnivoice)
 bash run.sh drive ten_bo_truyen                                        # thử upload Drive
 bash run.sh analyze ten_bo_truyen                                      # nhận diện lại thể loại
 bash run.sh styles                                                     # danh sách thể loại / chủ đề / phong cách vẽ (donghua_3d, anime_cn...)
 bash run.sh check                                                      # kiểm tra ổ container, Ollama, ComfyUI, VieNeu, model, GPU
 ```
+
+## Kịch bản đạo diễn ngoài (agy)
+
+Thay vì để Ollama `qwen2.5:14b` trên pod tự chia shot (dễ gán nhầm người nói, vẽ người lạ cho suy nghĩ nội tâm hoặc lặp khung hình), bạn có thể dùng **agy / Gemini** viết sẵn kịch bản đạo diễn chuẩn `Chuong_XXXX.director.json` offline (xem chi tiết Schema v1 tại [docs/DIRECTOR_SCRIPT.md](docs/DIRECTOR_SCRIPT.md) và prompt mẫu tại [tools/agy_director_prompt.md](tools/agy_director_prompt.md)):
+
+1. **Xuất prompt pack** (gồm Story Bible JSON + văn bản chương đã làm sạch + Schema v1 + quy tắc):
+   ```bash
+   python studio.py director-pack <ten_du_an> --ch 1
+   # Tạo ra: projects/<slug>/director/Chuong_0001.prompt.md
+   ```
+2. **Giao `agy` viết kịch bản JSON** theo [tools/agy_director_prompt.md](tools/agy_director_prompt.md) và `Chuong_0001.prompt.md`, lưu kết quả vào `projects/<slug>/director/Chuong_0001.director.json`.
+3. **Kiểm tra hợp lệ & xem thống kê** (đối chiếu ID Bible, khớp 100% văn bản chương, luật nội tâm/thoại/luân phiên khung hình):
+   ```bash
+   python studio.py director-check <ten_du_an> --ch 1
+   ```
+4. **Đặt file kịch bản** vào một trong hai nơi:
+   - `projects/<slug>/director/Chuong_0001.director.json` *(ưu tiên)*, **hoặc**
+   - Thư mục `input/` của bộ truyện trên Google Drive (ngay cạnh `Chuong_0001.txt` — `pull_chapters` tự động kéo cả `*.director.json`).
+5. **Chạy trên RunPod / Colab như bình thường:**
+   ```bash
+   bash run.sh run <ten_du_an> --chapters 1              # hoặc thêm --max-scenes 3 để chạy pilot
+   ```
+   Khi thấy kịch bản hợp lệ, pipeline tự bỏ qua Ollama, ghi log `[Đạo diễn] Dùng kịch bản đạo diễn ngoài: <file>`, giữ nguyên đường ống `compile()` (style `donghua_3d`, refs casting, negative, giữ nam tính), lấy thời lượng shot theo audio TTS thực tế và tự cập nhật cache khi file kịch bản thay đổi. Nếu kịch bản lỗi, pipeline báo lỗi chi tiết và lùi về Ollama (đặt `director.external_required: true` trong `config/settings.yaml` nếu muốn bắt buộc dùng kịch bản ngoài).
 
 ## Cấu trúc thư mục
 

@@ -35,6 +35,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _base_cfg():
     cfg = copy.deepcopy(read_yaml(os.path.join(ROOT, "config", "settings.yaml")))
+    cfg.setdefault("director", {})["external_required"] = False  # test luồng Ollama dự phòng
     cfg["video"].update({
         "resolution": [640, 360],
         "fps": 12,

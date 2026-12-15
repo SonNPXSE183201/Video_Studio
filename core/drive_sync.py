@@ -303,7 +303,7 @@ class DriveSync:
         series_name: str,
         chapters_folder: Optional[str] = None,
     ) -> bool:
-        """Kéo file chương đầu vào (*.txt) từ Drive về `<project_dir>/chapters/` nếu đã cấu hình/tồn tại."""
+        """Kéo file chương đầu vào (*.txt và *.director.json) từ Drive về `<project_dir>/chapters/` nếu đã cấu hình/tồn tại."""
         if not self.enabled or not project_dir:
             return False
         if not self.available():
@@ -321,7 +321,8 @@ class DriveSync:
             copied = 0
             for entry in sorted(os.listdir(src_dir)):
                 full = os.path.join(src_dir, entry)
-                if os.path.isfile(full) and entry.lower().endswith(".txt"):
+                lower_entry = entry.lower()
+                if os.path.isfile(full) and (lower_entry.endswith(".txt") or lower_entry.endswith(".director.json")):
                     if not _copy_file_atomic(full, os.path.join(local_chapters, entry)):
                         return False
                     copied += 1
@@ -333,6 +334,7 @@ class DriveSync:
             "--retries", "5",
             "--transfers", str(self.transfers),
             "--filter", "+ *.txt",
+            "--filter", "+ *.director.json",
             "--filter", "- **",
         ]
         rc = self._run_rclone(cmd, f"Pull chapters <- {src[0]}")

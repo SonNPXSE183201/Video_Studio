@@ -139,7 +139,7 @@ try:
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability(0)
         if (major, minor) >= (8, 9):
-            print("--fast fp8_matrix_mult", end="")
+            pass  # Không bật cờ tăng tốc mặc định: Qwen-Image ra ảnh đen với --fast (đo 15/12/2026)
 except Exception:
     pass
 PY

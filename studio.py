@@ -6,6 +6,8 @@
   python studio.py status ten_du_an
   python studio.py redo   ten_du_an --ch 3 [--scene 12] --stage image
   python studio.py sync   ten_du_an <push|pull> [--chapters-folder thu_muc]
+  python studio.py director-pack  ten_du_an --ch N
+  python studio.py director-check ten_du_an --ch N [--file duong_dan]
   python studio.py voices
   python studio.py check
   python studio.py styles
@@ -264,6 +266,86 @@ def cmd_sync(cfg, args) -> None:
     sys.exit(0 if ok else 1)
 
 
+def cmd_director_pack(cfg, args) -> None:
+    from core.director_script import build_director_pack
+    from core.series_analyzer import heuristic_genre, heuristic_themes
+    from core.style import apply_themes, genre_for_chapter, load_art_style, load_style
+    from core.text_processor import clean_paragraphs
+
+    project = open_project(cfg, args.name)
+    chapter_path = project.chapter_file(args.ch)
+    if not chapter_path:
+        sys.exit(f"Không tìm thấy file chương {args.ch} trong {project.chapters_dir}")
+
+    series = project.load_series()
+    with open(chapter_path, "r", encoding="utf-8") as handle:
+        raw_text = handle.read()
+    sample = "\n".join(clean_paragraphs(raw_text))[:6000]
+
+    genre = series.get("genre")
+    if genre in (None, "", "auto"):
+        genre = heuristic_genre(sample)
+    else:
+        genre = genre_for_chapter(series, args.ch)
+    themes = series.get("themes")
+    if themes in (None, "", "auto"):
+        themes = heuristic_themes(sample)
+    elif not isinstance(themes, list):
+        themes = [t.strip() for t in str(themes).split(",") if t.strip() and t.strip() != "auto"]
+
+    style = apply_themes(load_style(genre), themes)
+    art_name = series.get("art_style") or cfg.get("series", {}).get("default_art_style", "donghua_3d")
+    art = load_art_style(art_name)
+
+    out_path, info = build_director_pack(
+        project=project,
+        chapter=args.ch,
+        chapter_path=chapter_path,
+        style=style,
+        art=art,
+        series=series,
+        repo_root=ROOT,
+    )
+    print(f"[OK] Đã tạo director prompt pack: {out_path}")
+    print(
+        f"     Chương {info['chapter']} ({info['title']}): {info['paragraphs']} đoạn, {info['chars_len']} ký tự | "
+        f"Bible: {info['bible_characters']} nhân vật, {info['bible_locations']} địa điểm, {info['bible_props']} đạo cụ"
+    )
+    print(f"     File kịch bản đầu ra dự kiến: {info['target_script']}")
+
+
+def cmd_director_check(cfg, args) -> None:
+    from core.character_registry import CharacterRegistry
+    from core.director_script import format_director_report, load_and_validate_director_script
+    from core.location_registry import LocationRegistry
+    from core.prop_registry import PropRegistry
+    from core.text_processor import clean_paragraphs
+
+    project = open_project(cfg, args.name)
+    chapter_path = project.chapter_file(args.ch)
+    if not chapter_path:
+        sys.exit(f"Không tìm thấy file chương {args.ch} trong {project.chapters_dir}")
+
+    script_path = args.file or project.find_director_script(args.ch, chapter_path)
+    if not script_path:
+        sys.exit(
+            f"[XX] Không tìm thấy kịch bản đạo diễn cho chương {args.ch}.\n"
+            f"     Đã tìm tại: {project.director_script_path(args.ch)} và thư mục {project.chapters_dir}"
+        )
+
+    with open(chapter_path, "r", encoding="utf-8") as handle:
+        paragraphs = clean_paragraphs(handle.read())
+
+    chars = CharacterRegistry(project.characters_path)
+    locs = LocationRegistry(project.locations_path)
+    props = PropRegistry(project.props_path)
+    result = load_and_validate_director_script(
+        script_path, paragraphs, chapter=args.ch, chars=chars, locs=locs, props=props
+    )
+    print(format_director_report(script_path, result))
+    sys.exit(0 if result.ok else 1)
+
+
 def cmd_check(cfg, args) -> None:
     from core.comfy_client import ComfyClient, ImageGenerator
     from core.hardware import DISK_WARN_GB, check_disk_space
@@ -410,6 +492,17 @@ def main() -> None:
     p.add_argument("action", choices=["push", "pull"], help="push (đẩy lên Drive) | pull (kéo từ Drive)")
     p.add_argument("--chapters-folder", default=None, help="Ghi đè thư mục chương đầu vào khi pull")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("director-pack", help="Xuất prompt pack (Bible + chương + schema) cho LLM đạo diễn ngoài")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
+    p.set_defaults(func=cmd_director_pack)
+
+    p = sub.add_parser("director-check", help="Kiểm tra tính hợp lệ và thống kê kịch bản đạo diễn ngoài (.director.json)")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
+    p.add_argument("--file", default=None, help="Đường dẫn file .director.json tùy chọn (mặc định tự tìm)")
+    p.set_defaults(func=cmd_director_check)
 
     sub.add_parser("voices", help="Liệt kê danh sách preset giọng thật của VieNeu-TTS").set_defaults(func=cmd_voices)
     sub.add_parser("styles", help="Liệt kê thể loại và phong cách vẽ").set_defaults(func=cmd_styles)
