@@ -85,3 +85,28 @@ Toàn bộ ổ `/content` trên Colab sẽ bị xóa sạch khi phiên ngắt ho
    - Nhờ cơ chế kiểm tra tồn tại + fingerprint ở từng bước, tool **tự động bỏ qua** toàn bộ audio, ảnh và clip motion đã làm ở phiên trước, chỉ chạy tiếp các shot còn thiếu!
 3. **Tự động dọn dẹp:**
    - Ngay khi chương dựng xong và video đã copy an toàn lên Drive (`chapters/Chuong_XXXX.mp4`), thư mục `_checkpoint/chXXXX/` trên Drive được **tự động xóa** để không chiếm dung lượng Drive.
+
+---
+
+## 6. Số đo thực tế (18/12/2026 — A100-SXM4-40GB, Colab Pro, ~9,6 CU/giờ)
+
+Chương "Ao cá Lv1" (truyện mới, ~5.900 chữ): audio 852 s → video **14:12**, 269 shot
+(88 Wan I2V + 19 nhép miệng S2V + 162 Ken Burns cảnh không người).
+
+| Giai đoạn | Thời gian | CU |
+|---|---:|---:|
+| Cài môi trường + khởi động dịch vụ (phiên mới) | ~15 phút | ~2,4 |
+| Phân tích thể loại (Ollama) | 2,8 phút | 0,45 |
+| TTS VieNeu + kiểm ASR | 1,4 phút | 0,2 |
+| Casting ảnh mẫu (2 nhân vật, thiếu LoRA Lightning → 24 bước) | 4 phút | 0,65 |
+| Keyframe Qwen-Image-Edit (cảnh trống ~6 s/ảnh, có nhân vật ~12 s/ảnh) | 30,7 phút | 4,9 |
+| QA ảnh qwen2.5vl + vẽ lại 20 ảnh | 10 phút | 1,6 |
+| Motion Wan 2.2 14B (I2V ~24 s/shot, S2V ~40 s/shot) | 57 phút | 9,1 |
+| Dựng video trên **CPU** (encode 269 đoạn + crossfade + ghép tiếng/phụ đề) | 32 phút | 5,1 |
+| **Tổng một chương 14 phút** | **~2 giờ 35 phút** | **~25 CU** |
+
+Nhận xét:
+- A100 **không có NVENC** → 32 phút dựng video GPU đứng không. G4 (RTX PRO 6000, có NVENC) rút bước này còn ~5–8 phút.
+- Gộp nhiều chương trong một phiên để chỉ tốn 1 lần cài đặt.
+- Với 200 CU/tháng: ~8 chương dài 14 phút, hoặc ~13 chương dài 8 phút.
+- Notebook ghi `review/colab_run_log.txt` (log có mốc thời gian) và `review/colab_gpu.csv` (GPU %, VRAM, W, RAM mỗi 30 s) để tính lại chi phí.
