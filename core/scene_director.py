@@ -1634,7 +1634,7 @@ class SceneDirector:
             parts.append(self.series.get("era_en") or self.style.get("world_en", ""))
             if override.get("extra_en"):
                 parts.append(str(override["extra_en"]))
-            parts.append(self.art.get("positive", ""))
+            parts.append(art_positive_for(self.art, meta.get("population_mode", "none")))
             positive = override.get("prompt") or ", ".join(p.strip() for p in parts if p and p.strip())
 
             gender_neg = self.chars.get_gender_negative(ids)
@@ -1727,3 +1727,22 @@ class SceneDirector:
                 }
             )
         return compiled
+
+
+_PEOPLE_STYLE_WORDS = ("skin", "eyes", "eye ", "hair", "hanfu", "brocade", "face", "character", "makeup", "body")
+
+
+def art_positive_for(art, population_mode):
+    """Đuôi phong cách vẽ; cảnh không người bỏ các cụm mô tả người (da, mắt, tóc, hanfu...).
+
+    Qwen-Image-Edit chạy Lightning (cfg ~1) gần như bỏ qua negative prompt, nên chỉ cần
+    positive nhắc "skin shading, detailed eyes, hanfu" là model tự vẽ thêm một người lạ.
+    """
+    positive = str((art or {}).get("positive", "") or "")
+    if str(population_mode or "none") != "none":
+        return positive
+    if (art or {}).get("positive_empty"):
+        return str(art["positive_empty"])
+    kept = [t.strip() for t in positive.split(",")
+            if t.strip() and not any(w in t.lower() for w in _PEOPLE_STYLE_WORDS)]
+    return ", ".join(kept)
