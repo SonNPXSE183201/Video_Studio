@@ -284,6 +284,10 @@ def _parse_props_en(
 
 
 # ------------------------------------------------------------------ validator
+MAX_CONSECUTIVE_EMPTY = 3
+MAX_EMPTY_RATIO = 0.5
+
+
 def validate_director_script(
     data: Any,
     chapter_paragraphs: List[str],
@@ -396,6 +400,7 @@ def validate_director_script(
     chapter_text = cleaned_chapter_text(chapter_paragraphs)
     scene_parts: List[Tuple[str, str]] = []
     flat_shots_for_framing: List[Tuple[str, str]] = []  # (label, shot_type)
+    flat_pops: List[Tuple[str, str]] = []  # (label, population_mode)
 
     kind_counts: Counter = Counter()
     shot_type_counts: Counter = Counter()
@@ -559,6 +564,7 @@ def validate_director_script(
                 pop = ""
             else:
                 pop_counts[pop] += 1
+                flat_pops.append((sh_label, pop))
                 if isinstance(raw_vis, list) and len(raw_vis) != POPULATION_EXPECTED_COUNT[pop]:
                     errors.append(
                         f"{sh_label}: 'population_mode' là '{pop}' (cần {POPULATION_EXPECTED_COUNT[pop]} nhân vật) "
@@ -847,6 +853,26 @@ def validate_director_script(
             errors.append(
                 f"Vi phạm luật luân phiên khung hình: 3 shot liên tiếp ({l0} -> {l1} -> {l2}) "
                 f"đều dùng cùng shot_type='{t2}'."
+            )
+
+    # Luật chống lặp cảnh trống: không quá MAX_CONSECUTIVE_EMPTY shot không người liên tiếp
+    run: List[str] = []
+    for lbl, pop in flat_pops + [("", "end")]:
+        if pop == "none":
+            run.append(lbl)
+            continue
+        if len(run) > MAX_CONSECUTIVE_EMPTY:
+            errors.append(
+                f"Quá nhiều shot không người liên tiếp ({len(run)} shot: {run[0]} -> {run[-1]}), tối đa "
+                f"{MAX_CONSECUTIVE_EMPTY}. Chèn shot có nhân vật đang nói/nghĩ/hành động (single/pair) xen giữa."
+            )
+        run = []
+    if flat_pops:
+        empty_ratio = sum(1 for _, p in flat_pops if p == "none") / len(flat_pops)
+        if empty_ratio > MAX_EMPTY_RATIO:
+            errors.append(
+                f"Tỷ lệ shot không người {empty_ratio:.0%} vượt mức {MAX_EMPTY_RATIO:.0%}: video sẽ lặp cảnh trống. "
+                "Đoạn dẫn truyện về nhân vật phải vẽ nhân vật đó (population_mode single)."
             )
 
     stats = {
@@ -1807,7 +1833,7 @@ def _compact_schema_v2_reference() -> str:
         f"  - `motion_prompt_en` (**<= {V2_MAX_MOTION_WORDS} từ**): quán tính áo/tóc/môi trường sống động (cấm `subtle breathing`).\n"
         f"  - `continuity_note` (**<= {V2_MAX_CONTINUITY_WORDS} từ**): ghi ngắn nối hành động/trạng thái từ shot trước.\n"
         "- `image_prompt_en`: tùy chọn (bỏ qua trong v2).\n\n"
-        "### 8 Luật sắt bắt buộc\n"
+        "### 9 Luật sắt bắt buộc\n"
         "1. Toàn vẹn văn bản 100%: ghép `scene.text` == văn bản chương; ghép `shot.text` == `scene.text`.\n"
         "2. Chỉ dùng ID có trong Story Bible ở mục 3.\n"
         "3. `inner_thought` (`lipsync: false`, chỉ vẽ người nghĩ hoặc `[]`); `system_voice` (`speaker_id: \"system\"`, `lipsync: false`, cấm UI game).\n"
@@ -1815,7 +1841,8 @@ def _compact_schema_v2_reference() -> str:
         "5. Không lặp 3 shot liên tiếp cùng `shot_type`; không lặp 2 shot liên tiếp cùng `shot_type` + tư thế.\n"
         "6. Đồng nhất trang phục theo `outfit_by_character` trừ khi truyện đổi đồ (`outfit_changed: true`).\n"
         "7. Tu sĩ trẻ 20–28 tuổi (trừ khi truyện tả già); nam giới nam tính rõ ràng.\n"
-        "8. Liền mạch giữa các shot: `action_start_en` shot sau nối tiếp `action_end_en` shot trước; mỗi shot 2–5 giây (~25–70 ký tự tiếng Việt)."
+        "8. Liền mạch giữa các shot: `action_start_en` shot sau nối tiếp `action_end_en` shot trước; mỗi shot 2–5 giây (~25–70 ký tự tiếng Việt).\n"
+        f"9. Chống lặp cảnh trống: tối đa {MAX_CONSECUTIVE_EMPTY} shot `population_mode: \"none\"` liên tiếp và tổng shot không người <= {int(MAX_EMPTY_RATIO*100)}%. Dẫn truyện kể về suy nghĩ/hành động của nhân vật thì vẽ nhân vật đó; shot trống phải đổi địa điểm/đạo cụ/góc máy khác nhau."
     )
 
 
