@@ -7,7 +7,7 @@ import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from core.adaptation import director_screenplay
+from core.adaptation import adapt_output_path, director_screenplay
 from core.character_registry import CharacterRegistry
 from core.director_script import (
     build_director_pack,
@@ -312,6 +312,9 @@ def run_director_batch(
 
         # 2-4. Chạy agent trong phiên mới + kiểm tra + retry sửa lỗi nếu thất bại
         max_attempts = 1 + max(0, int(retries))
+        # Agent đạo diễn chỉ được ghi director.json; screenplay là đầu vào đã duyệt -> chụp lại để phát hiện bị sửa.
+        sp_path = str(adapt_output_path(project, ch, "screenplay")) if screenplay is not None else ""
+        sp_bytes = open(sp_path, "rb").read() if sp_path and os.path.isfile(sp_path) else None
         last_result = None
         last_errors: List[str] = []
         attempts_used = 0
@@ -374,13 +377,29 @@ def run_director_batch(
                     last_result = None
                     continue
 
+                screenplay_tampered = False
+                if sp_bytes is not None:
+                    current = open(sp_path, "rb").read() if os.path.isfile(sp_path) else None
+                    if current != sp_bytes:
+                        with open(sp_path, "wb") as handle:
+                            handle.write(sp_bytes)
+                        screenplay_tampered = True
+                        print(f"[Cảnh báo] Agent đã sửa {sp_path}; đã khôi phục bản gốc.")
+
                 # 3. director-check
                 last_result = load_and_validate_director_script(
                     output_path, paragraphs, chapter=ch, chars=chars, locs=locs, props=props, screenplay=screenplay
                 )
-                if last_result.ok:
+                if last_result.ok and not screenplay_tampered:
                     break
                 last_errors = list(last_result.errors)
+                if screenplay_tampered:
+                    last_errors.insert(
+                        0,
+                        f"KHÔNG được sửa {sp_path} (đã khôi phục). Chỉ ghi {output_path}. "
+                        "Nếu một dòng screenplay không thể đạo diễn, hãy dừng và ghi rõ lý do; "
+                        "người dùng sẽ chạy lại adapt-batch.",
+                    )
                 if rc != 0:
                     last_errors.insert(0, f"Tiến trình agent thoát với mã lỗi {rc}.")
             finally:

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -152,6 +153,10 @@ def _check_speech(line, refs, sources, limit, label, errors) -> int:
         errors.append(f"{label} cần điền lời đọc vào text_vi.")
         return 0
     size = len(value.strip())
+    if not re.search(r"\w", clean_for_match(value)):
+        errors.append(
+            f"{label} không có chữ nào đọc được cho TTS. Hãy bỏ dòng này hoặc đổi thành dòng action (không lời)."
+        )
     if line["kind"] == "narration" and size > limit:
         errors.append(f"{label} có {size} ký tự. Hãy tách lời dẫn thành các dòng tối đa {limit} ký tự.")
     if line["kind"] == "system_voice" and line.get("verbatim") is not True:
