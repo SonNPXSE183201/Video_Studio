@@ -6,6 +6,7 @@
   python studio.py status ten_du_an
   python studio.py redo   ten_du_an --ch 3 [--scene 12] --stage image
   python studio.py sync   ten_du_an <push|pull> [--chapters-folder thu_muc]
+  python studio.py adapt-check ten_du_an --ch N
   python studio.py director-pack  ten_du_an --ch N
   python studio.py director-check ten_du_an --ch N [--file duong_dan]
   python studio.py director-state ten_du_an --ch N [--file duong_dan]
@@ -305,6 +306,15 @@ def cmd_director_pack(cfg, args) -> None:
     print(f"     File kịch bản đầu ra dự kiến: {info['target_script']}")
 
 
+def cmd_adapt_check(cfg, args) -> None:
+    from core.adaptation import format_adaptation_report, load_and_validate_adaptation
+
+    project = open_project(cfg, args.name)
+    result = load_and_validate_adaptation(project, args.ch, cfg.get("adapt", {}))
+    print(format_adaptation_report(project, result))
+    sys.exit(0 if result.ok else 1)
+
+
 def cmd_director_check(cfg, args) -> None:
     from core.character_registry import CharacterRegistry
     from core.director_script import (
@@ -564,6 +574,11 @@ def main() -> None:
     p.add_argument("action", choices=["push", "pull"], help="push (đẩy lên Drive) | pull (kéo từ Drive)")
     p.add_argument("--chapters-folder", default=None, help="Ghi đè thư mục chương đầu vào khi pull")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("adapt-check", help="Kiểm tra beat và kịch bản chuyển thể theo chương gốc")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
+    p.set_defaults(func=cmd_adapt_check)
 
     p = sub.add_parser("director-pack", help="Xuất prompt pack (Bible + chương + schema) cho LLM đạo diễn ngoài")
     p.add_argument("name")
