@@ -47,7 +47,8 @@ _SCREENPLAY_SCHEMA = """- Gốc: `version: 1`, `chapter` (số nguyên đúng s�
   Có thể thêm `flashback: true` cho hồi tưởng có trong nguồn.
 - Dòng `action`: thêm `visual_vi` (chuỗi) và `duration_sec` (số).
 - Dòng có lời: thêm `speaker_id` (ID), `text_vi` (chuỗi) và
-  `verbatim: true` cho thoại then chốt hoặc lời hệ thống cần giữ nguyên."""
+  `verbatim: true` CHỈ cho lời hệ thống `system_voice` (bắt buộc nguyên văn). Thoại nhân vật
+  không đặt `verbatim` (được chuốt lại cho tự nhiên)."""
 
 _BEATS_EXAMPLE = """{
   "chapter": 99,
@@ -63,7 +64,7 @@ _SCREENPLAY_EXAMPLE = """{
     "lines": [
       {"id": "s1l01", "kind": "narration", "speaker_id": "narrator", "text_vi": "Trạm tối đi.", "source_refs": ["p001"]},
       {"id": "s1l02", "kind": "action", "duration_sec": 3.0, "visual_vi": "Lam giơ đèn lên.", "source_refs": ["p002"]},
-      {"id": "s1l03", "kind": "dialogue", "speaker_id": "lam", "text_vi": "Đèn tắt rồi!", "source_refs": ["p003"], "verbatim": true},
+      {"id": "s1l03", "kind": "dialogue", "speaker_id": "lam", "text_vi": "Tắt đèn rồi kìa!", "source_refs": ["p003"]},
       {"id": "s1l04", "kind": "inner_thought", "speaker_id": "lam", "text_vi": "Còn điện chứ?", "source_refs": ["p004"]},
       {"id": "s1l05", "kind": "system_voice", "speaker_id": "system", "text_vi": "【Hết điện.】", "source_refs": ["p005"], "verbatim": true}
     ]
@@ -74,8 +75,13 @@ _EDITORIAL_RULES = """## Biên tập tiếng Việt
 - Viết lời dẫn theo lối thuyết minh phim, ngôi thứ ba, câu ngắn, mỗi ý chỉ nói một lần.
 - Chuyển tả cảnh thành dòng `action` với `visual_vi` cụ thể, có thể dựng bằng hình.
 - Rút độc thoại dài thành `inner_thought` ngắn, gán đúng nhân vật đang nghĩ.
-- Đánh dấu thoại then chốt trong `keep_quotes`. Khi viết kịch bản, giữ nguyên văn thoại
-  then chốt và thông báo hệ thống cả dấu 【】, đặt `verbatim: true`.
+- Nguồn là bản convert nên câu thoại thường cứng, sai trật tự từ, thừa trợ từ ("a", "liền",
+  "chúng ta X"). Chuốt lại thoại nhân vật thành tiếng Việt nói tự nhiên, ngắn, hợp tính cách và
+  giọng tu tiên (ta/ngươi, tiểu ca, lão phu...), nhưng GIỮ ĐÚNG NGHĨA, thông tin, tên riêng,
+  con số và thái độ; không thêm ý mới. `keep_quotes` đánh dấu thoại then chốt bắt buộc phải
+  xuất hiện (đã chuốt) trong kịch bản, với `source_refs` trỏ về đoạn gốc.
+- Thông báo hệ thống `【】` giữ nguyên văn cả dấu 【】, đặt `verbatim: true`.
+- Lời dẫn và độc thoại cũng phải là tiếng Việt trơn tru, không giữ văn phong convert.
 - Giữ trình tự và diễn biến của nguồn. Không bịa sự kiện, nhân vật hay bối cảnh."""
 
 

@@ -255,11 +255,13 @@ class VoiceCaster:
         overrides: Optional[Dict[str, str]] = None,
         accent_pool: str = "north_first",
         narrator_voice: Optional[str] = None,
+        existing_only: bool = False,
     ):
         norm_mode = str(mode or "single").strip().lower()
         if norm_mode not in VALID_MODES:
             raise ValueError(f"voice mode không hợp lệ: {mode!r} (chỉ hỗ trợ {VALID_MODES}).")
         self.mode = norm_mode
+        self.existing_only = existing_only
         self.accent_pool = str(accent_pool or "north_first").strip().lower()
         self.overrides: Dict[str, str] = {} if norm_mode == "single" else {str(k): str(v) for k, v in (overrides or {}).items() if v}
 
@@ -377,6 +379,12 @@ class VoiceCaster:
             return self.narrator_voice
         if not _registry_has_character(registry, char_id):
             return self.narrator_voice
+        if self.existing_only:
+            return (
+                self._valid_character_voice(self.overrides.get(char_id))
+                or self._valid_character_voice(_registry_get_voice(registry, char_id))
+                or self.narrator_voice
+            )
 
         role = _registry_get_role(registry, char_id)
         if role not in IMPORTANT_ROLES:

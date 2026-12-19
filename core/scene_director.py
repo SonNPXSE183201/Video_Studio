@@ -1178,11 +1178,12 @@ class SceneDirector:
         limit_sec = float(self.shot_max_sec if max_shot_sec is None else max_shot_sec)
         starts = {c["id"]: int(c["start_ms"]) for c in (timeline or {}).get("chunks", [])}
         total_ms = int((timeline or {}).get("total_duration_ms", 0))
+        silent_starts = {w["shot_index"]: w["start_ms"] for w in (timeline or {}).get("silent_shots", [])}
 
         raw_starts: List[Optional[int]] = []
         for sh in shots:
             ids = [cid for cid in (sh.get("chunk_ids") or []) if cid in starts]
-            raw_starts.append(starts[ids[0]] if ids else None)
+            raw_starts.append(starts[ids[0]] if ids else silent_starts.get(sh["index"]))
         for i, val in enumerate(raw_starts):
             if val is None:
                 raw_starts[i] = raw_starts[i - 1] if i else 0
@@ -1581,9 +1582,8 @@ class SceneDirector:
             location = self.locs.description(meta.get("location_id")) or meta.get("location_en", "")
             location_state = str(meta.get("location_state_en") or "").strip() or self.locs.state_at(meta.get("location_id"), chapter)
 
-            is_v2_slim = (meta.get("schema_version") == 2) and not override.get("subject_en")
-            if is_v2_slim:
-                # Schema v2: ghép prompt đầy đủ từ các trường cấu trúc + visual_en ngắn (giữ nguyên thông tin như v1).
+            if meta.get("schema_version") in (2, 3) and not override.get("subject_en"):
+                # Schema v2/v3 ghép prompt từ các trường cấu trúc và visual_en ngắn.
                 visual_en = str(meta.get("visual_en") or meta.get("subject_en") or "").strip()
                 subject = visual_en
                 parts.extend(char_parts)

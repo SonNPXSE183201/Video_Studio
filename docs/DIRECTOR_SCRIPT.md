@@ -1,4 +1,6 @@
-# Kịch bản Đạo diễn Ngoài (`Chuong_XXXX.director.json`) — Schema v2 (tương thích ngược v1)
+# Kịch bản đạo diễn ngoài (`Chuong_XXXX.director.json`) — v1, v2 và v3
+
+Trong `config/settings.yaml`, `director.source_mode` mặc định là `verbatim` cho chương nguyên văn (v1/v2). Với chương đã chuyển thể, chọn `adapted` và dùng [schema v3](#5-schema-v3-cho-kịch-bản-chuyển-thể).
 
 Tài liệu này quy định chuẩn JSON cho kịch bản đạo diễn ngoài do LLM bên ngoài (ví dụ **agy / Gemini**) biên tập offline cho từng chương truyện:
 - **Schema v2 (`schema_version: 2`, khuyến nghị mặc định):** rút gọn **35–45% token đầu ra** bằng cách bỏ trùng lặp giữa các trường cấu trúc và `image_prompt_en`, kế thừa mặc định từ cấp cảnh (`location_id`, `location_state_en`, `time_of_day`, `outfits_en`), và thay `image_prompt_en` bằng `visual_en` ngắn (`<= 35` từ). Khuyến khích xuất **minified JSON** (không thụt lề thừa).
@@ -27,7 +29,7 @@ Khi xử lý chương `N` (ví dụ chương 1 → `Chuong_0001.director.json`),
 
 ### Hành vi khi hợp lệ / không hợp lệ
 - **Hợp lệ:** Pipeline bỏ qua Ollama, ghi log `[Đạo diễn] Dùng kịch bản đạo diễn ngoài: <file>`, ánh xạ từng shot sang TTS chunks để lấy thời lượng thực tế.
-- **Không hợp lệ:** Pipeline ghi toàn bộ lỗi chi tiết bằng tiếng Việt và tự lùi về Ollama, **trừ khi** `director.external_required: true` trong `config/settings.yaml` (khi đó pipeline dừng và báo lỗi).
+- **Không hợp lệ trong chế độ `verbatim`**. Pipeline ghi lỗi chi tiết bằng tiếng Việt và tự lùi về Ollama khi `director.external_required: false`. Trong chế độ `adapted`, pipeline luôn dừng nếu thiếu đầu vào hợp lệ.
 - **Fingerprint cache:** Fingerprint bước đạo diễn bao gồm phiên bản schema và hash nội dung file `.director.json`.
 
 ---
@@ -95,7 +97,7 @@ Mỗi shot bao phủ một **đoạn con liên tiếp nguyên văn** (`text`) c�
 
 ---
 
-## 3. 8 Quy tắc Đạo diễn bắt buộc
+## 3. Quy tắc đạo diễn bắt buộc
 
 Validator (`core/director_script.py`) và `studio.py director-check` kiểm tra nghiêm ngặt:
 
@@ -112,6 +114,7 @@ Validator (`core/director_script.py`) và `studio.py director-check` kiểm tra 
    - `action_start_en` của shot sau nối tiếp đúng `action_end_en` của shot trước (tư thế, vật đang cầm, hướng nhìn) trừ khi đổi cảnh/nhảy thời gian; ghi gọn trong `continuity_note` (`<= 15` từ).
    - Cấm 2 shot liền nhau trùng cả `shot_type` + góc máy + tư thế; mỗi shot mang thông tin hình ảnh mới.
    - Nhịp độ mỗi shot **2–5 giây** (~25–70 ký tự tiếng Việt); tách hành động dài thành chuỗi match-cut (toàn cảnh → trung cảnh → cận tay/đạo cụ → cận mặt).
+9. **Chống lặp cảnh trống**. Tối đa 3 shot không người liên tiếp và tối đa 50% số shot trong chương. Các shot không lời vẫn tính vào giới hạn này nếu không có người trên hình.
 
 ---
 
@@ -231,3 +234,58 @@ Validator (`core/director_script.py`) và `studio.py director-check` kiểm tra 
   ]
 }
 ```
+
+## 5. Schema v3 cho kịch bản chuyển thể
+
+Đặt `source_mode` trong khối `director` hiện có của `config/settings.yaml`.
+
+```yaml
+director:
+  source_mode: adapted
+```
+
+Ví dụ cho chương 1 của dự án `phim_thu` chạy theo thứ tự sau.
+
+```sh
+python studio.py adapt-batch phim_thu --ch 1
+python studio.py director-batch phim_thu --ch 1
+python studio.py plan-dry phim_thu --ch 1
+```
+
+Pipeline kiểm tra `adapt/Chuong_0001.beats.json` và `adapt/Chuong_0001.screenplay.json` với chương gốc và Bible trước khi nhận `director/Chuong_0001.director.json` có `schema_version: 3`. Khi biên tập thủ công, dùng `director-pack` để tạo prompt từ screenplay, sau đó chạy `director-check` để kiểm tra và lưu trạng thái bàn giao. Các lệnh đều nhận tên dự án và `--ch 1`.
+
+### Ánh xạ dòng vào shot
+
+Giữ cấu trúc chương, các trường hình ảnh, kế thừa, chuyển động và quy tắc 2–9 của v2. Quy tắc 1 chuyển sang kiểm tra dòng như sau.
+
+- Bỏ `scene.text` và `shot.text`. Mỗi shot cần mảng `line_ids` không rỗng. ID phải tồn tại, không lặp và tăng theo vị trí dòng trong screenplay xuyên suốt mọi cảnh. Mỗi dòng có lời phải xuất hiện đúng một lần.
+- Các dòng có lời trong một shot phải cùng `kind` và `speaker_id` với shot. Khi đổi người nói hoặc loại lời, tách shot. Có thể gộp dòng `action` vào shot có lời để minh họa đồng thời. Khi đó chỉ đọc `text_vi` của các dòng có lời và không cộng thêm thời lượng hành động.
+- Shot chỉ có `action` dùng `kind: action` và mặc định `speaker_id: narrator` nếu dòng không khai báo người nói. Dùng `duration_sec` của shot (tối thiểu 0,6 giây theo giới hạn dựng phim). Nếu bỏ trường này, hệ thống cộng thời lượng các dòng hành động được tham chiếu. WAV có khoảng lặng tương ứng, không sinh chunk hay phụ đề cho hành động.
+
+Ví dụ hai shot trong một cảnh đã khai báo địa điểm và ánh sáng, với trang phục của `lam` có sẵn trong Bible. Dòng `s1l02` là hành động, dòng `s1l03` là lời của Lam.
+
+```json
+[
+  {
+    "line_ids": ["s1l02"], "kind": "action", "duration_sec": 3,
+    "visible_character_ids": [], "shot_type": "insert",
+    "camera_motion_en": "push toward wick", "action_start_en": "flame bends",
+    "action_end_en": "flame goes out", "visual_en": "charred wick in foreground",
+    "motion_prompt_en": "smoke curls above the brass lamp"
+  },
+  {
+    "line_ids": ["s1l03"], "kind": "dialogue", "speaker_id": "lam",
+    "visible_character_ids": ["lam"], "shot_type": "close_up", "lipsync": true,
+    "positions_en": "center", "eyeline_en": "down at lamp", "expression_en": "startled",
+    "camera_motion_en": "slow pull back", "action_start_en": "Lam watches the smoke",
+    "action_end_en": "Lam turns toward the door", "visual_en": "faint rim light",
+    "motion_prompt_en": "hair swings as Lam turns"
+  }
+]
+```
+
+VieNeu dùng giọng đã chỉ định trong `voice.overrides` hoặc đã lưu trong Bible nếu preset còn hợp lệ. Nhân vật chưa được phân giọng dùng giọng dẫn mặc định Ngọc Huyền. Chế độ `adapted` không tự phân giọng mới. Có thể ép toàn bộ chương dùng giọng dẫn bằng `--voice-mode single`.
+
+### Kiểm tra khô
+
+`python studio.py plan-dry <name> --ch N` đọc kịch bản ngoài theo chế độ hiện hành, không khởi động GPU, Ollama, ComfyUI hay TTS. Lệnh in số cảnh, shot, chunk, tổng số giây ước tính, tỷ lệ shot không người và số shot thoại. Tệp `projects/<name>/adapt/Chuong_XXXX.plan.json` chứa `stats`, `scenes` với các shot và `tts_chunks`. Ước tính gồm nhịp nghỉ và khoảng lặng. Khi dựng thật, pipeline căn lại theo WAV và có thể tách shot dài.

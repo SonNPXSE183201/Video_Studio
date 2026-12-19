@@ -10,6 +10,7 @@
   python studio.py adapt-pack ten_du_an --ch N --stage beats|screenplay
   python studio.py adapt-batch ten_du_an --ch N [--to M] [--retries 2] [--agent-cmd "..."] [--force]
   python studio.py director-pack  ten_du_an --ch N
+  python studio.py plan-dry ten_du_an --ch N
   python studio.py director-check ten_du_an --ch N [--file duong_dan]
   python studio.py director-state ten_du_an --ch N [--file duong_dan]
   python studio.py director-batch ten_du_an --ch 1-10 [--agent-cmd "..."] [--upload] [--retries 1] [--skip-existing]
@@ -26,6 +27,8 @@ from typing import Optional
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
+from core.adaptation import director_screenplay  # noqa: E402
+from core.director_script import format_director_report, save_director_state  # noqa: E402
 from core.hardware import code_dir  # noqa: E402
 from core.pipeline import STAGES, Studio  # noqa: E402
 from core.project import Project  # noqa: E402
@@ -271,6 +274,13 @@ def cmd_sync(cfg, args) -> None:
     sys.exit(0 if ok else 1)
 
 
+def _director_screenplay_or_exit(project, chapter, cfg):
+    try:
+        return director_screenplay(project, chapter, cfg)
+    except ValueError as exc:
+        sys.exit(str(exc))
+
+
 def cmd_director_pack(cfg, args) -> None:
     from core.director_batch import resolve_chapter_style_art
     from core.director_script import build_director_pack
@@ -293,6 +303,7 @@ def cmd_director_pack(cfg, args) -> None:
         art=art,
         series=series,
         repo_root=ROOT,
+        screenplay=_director_screenplay_or_exit(project, args.ch, cfg),
     )
     print(f"[OK] Đã tạo director prompt pack: {out_path}")
     print(
@@ -349,13 +360,9 @@ def cmd_adapt_batch(cfg, args) -> None:
     sys.exit(0 if summary["ok"] else 1)
 
 
-def cmd_director_check(cfg, args) -> None:
+def _load_director_input(cfg, args):
     from core.character_registry import CharacterRegistry
-    from core.director_script import (
-        format_director_report,
-        load_and_validate_director_script,
-        save_director_state,
-    )
+    from core.director_script import load_and_validate_director_script
     from core.location_registry import LocationRegistry
     from core.prop_registry import PropRegistry
     from core.text_processor import clean_paragraphs
@@ -364,67 +371,79 @@ def cmd_director_check(cfg, args) -> None:
     chapter_path = project.chapter_file(args.ch)
     if not chapter_path:
         sys.exit(f"Không tìm thấy file chương {args.ch} trong {project.chapters_dir}")
-
-    script_path = args.file or project.find_director_script(args.ch, chapter_path)
+    screenplay = _director_screenplay_or_exit(project, args.ch, cfg)
+    script_path = getattr(args, "file", None) or project.find_director_script(args.ch, chapter_path)
     if not script_path:
         sys.exit(
             f"[XX] Không tìm thấy kịch bản đạo diễn cho chương {args.ch}.\n"
-            f"     Đã tìm tại: {project.director_script_path(args.ch)} và thư mục {project.chapters_dir}"
+            f"     Đã tìm tại: {project.director_script_path(args.ch)} và thư mục {project.chapters_dir}\n"
+            f"     Chạy python studio.py director-batch {project.slug} --ch {args.ch}"
         )
-
     with open(chapter_path, "r", encoding="utf-8") as handle:
         paragraphs = clean_paragraphs(handle.read())
-
-    chars = CharacterRegistry(project.characters_path)
-    locs = LocationRegistry(project.locations_path)
-    props = PropRegistry(project.props_path)
+    registries = {
+        "chars": CharacterRegistry(project.characters_path),
+        "locs": LocationRegistry(project.locations_path),
+        "props": PropRegistry(project.props_path),
+    }
     result = load_and_validate_director_script(
-        script_path, paragraphs, chapter=args.ch, chars=chars, locs=locs, props=props
-    )
-    print(format_director_report(script_path, result))
-    if result.ok and result.data is not None:
-        state_path, _ = save_director_state(project, args.ch, result.data, chars, locs, props)
-        print(f"[OK] Đã lưu trạng thái cuối chương: {state_path}")
-    sys.exit(0 if result.ok else 1)
-
-
-def cmd_director_state(cfg, args) -> None:
-    from core.character_registry import CharacterRegistry
-    from core.director_script import (
-        format_director_report,
-        load_and_validate_director_script,
-        save_director_state,
-    )
-    from core.location_registry import LocationRegistry
-    from core.prop_registry import PropRegistry
-    from core.text_processor import clean_paragraphs
-
-    project = open_project(cfg, args.name)
-    chapter_path = project.chapter_file(args.ch)
-    if not chapter_path:
-        sys.exit(f"Không tìm thấy file chương {args.ch} trong {project.chapters_dir}")
-
-    script_path = args.file or project.find_director_script(args.ch, chapter_path)
-    if not script_path:
-        sys.exit(
-            f"[XX] Không tìm thấy kịch bản đạo diễn cho chương {args.ch}.\n"
-            f"     Đã tìm tại: {project.director_script_path(args.ch)} và thư mục {project.chapters_dir}"
-        )
-
-    with open(chapter_path, "r", encoding="utf-8") as handle:
-        paragraphs = clean_paragraphs(handle.read())
-
-    chars = CharacterRegistry(project.characters_path)
-    locs = LocationRegistry(project.locations_path)
-    props = PropRegistry(project.props_path)
-    result = load_and_validate_director_script(
-        script_path, paragraphs, chapter=args.ch, chars=chars, locs=locs, props=props
+        script_path, paragraphs, chapter=args.ch, screenplay=screenplay, **registries
     )
     if not result.ok or result.data is None:
         print(format_director_report(script_path, result))
+        if screenplay is not None:
+            print(f"Chạy python studio.py director-batch {project.slug} --ch {args.ch}")
         sys.exit(1)
+    return project, script_path, result, registries, paragraphs, screenplay
 
-    state_path, state = save_director_state(project, args.ch, result.data, chars, locs, props)
+
+def cmd_plan_dry(cfg, args) -> None:
+    from core.adaptation import adapt_output_path
+    from core.director_script import convert_director_script
+    from core.utils import write_json
+
+    project, _, result, registries, paragraphs, screenplay = _load_director_input(cfg, args)
+    try:
+        scenes, chunks = convert_director_script(
+            result.data, paragraphs, args.ch, **registries,
+            tts_cfg=cfg.get("tts"), glossary=project.load_glossary(), screenplay=screenplay,
+        )
+    except ValueError as exc:
+        sys.exit(str(exc))
+    shots = [shot for scene in scenes for shot in scene["shots"]]
+    duration = round(sum(shot["estimated_sec"] for shot in shots), 2)
+    empty_pct = 100 * result.stats["population_modes"].get("none", 0) / len(shots)
+    dialogue = result.stats["kinds"].get("dialogue", 0)
+    plan = {
+        "chapter": args.ch,
+        "source_mode": "adapted" if screenplay is not None else "verbatim",
+        "schema_version": result.data["schema_version"],
+        "stats": {
+            "scenes": len(scenes), "shots": len(shots), "chunks": len(chunks),
+            "estimated_duration_sec": duration, "empty_shot_pct": round(empty_pct, 2),
+            "dialogue_shots": dialogue,
+        },
+        "scenes": scenes,
+        "tts_chunks": chunks,
+    }
+    path = adapt_output_path(project, args.ch, "plan")
+    write_json(str(path), plan)
+    print(f"Chương {args.ch} | {len(scenes)} cảnh | {len(shots)} shot | {len(chunks)} chunk | "
+          f"ước tính {duration:.2f} giây | {empty_pct:.1f}% shot không người | {dialogue} shot thoại")
+    print(f"[OK] Đã ghi {path}")
+
+
+def cmd_director_check(cfg, args) -> None:
+    project, script_path, result, registries, *_ = _load_director_input(cfg, args)
+    print(format_director_report(script_path, result))
+    state_path, _ = save_director_state(project, args.ch, result.data, **registries)
+    print(f"[OK] Đã lưu trạng thái cuối chương: {state_path}")
+    sys.exit(0)
+
+
+def cmd_director_state(cfg, args) -> None:
+    project, _, result, registries, *_ = _load_director_input(cfg, args)
+    state_path, state = save_director_state(project, args.ch, result.data, **registries)
     last_loc = state.get("last_location") or {}
     print(f"[OK] Đã trích xuất trạng thái cuối chương {args.ch}: {state_path}")
     print(
@@ -628,6 +647,11 @@ def main() -> None:
     p.add_argument("--agent-cmd", help="Ghi đè adapt.agent_cmd trong settings.yaml")
     p.add_argument("--force", action="store_true", help="Chạy lại cả tầng đã hợp lệ")
     p.set_defaults(func=cmd_adapt_batch)
+
+    p = sub.add_parser("plan-dry", help="Kiểm tra cảnh, shot và chunk TTS mà không dựng video")
+    p.add_argument("name")
+    p.add_argument("--ch", required=True, type=int)
+    p.set_defaults(func=cmd_plan_dry)
 
     p = sub.add_parser("director-pack", help="Xuất prompt pack (Bible + chương + schema) cho LLM đạo diễn ngoài")
     p.add_argument("name")

@@ -320,7 +320,9 @@ class AudioBuilder:
         voice_resolver: Optional[Any] = None,
         ignore_terms: Optional[Iterable[str]] = None,
         registry: Optional[Any] = None,
+        silent_shots: Optional[Dict[int, List[Tuple[int, int]]]] = None,
     ) -> Dict[str, Any]:
+        """silent_shots ánh xạ số chunk đã phát sang các cặp (shot_index, thời lượng ms)."""
         chunk_voices = [self._resolve_chunk_voice(c, voice_resolver, registry) for c in chunks]
         params_fp = self._params_fp(voice_fp)
         audio_fp = fingerprint(
@@ -337,6 +339,8 @@ class AudioBuilder:
             ],
             self.cfg.get("fade_ms", 10),
         )
+        if silent_shots:
+            audio_fp = fingerprint(audio_fp, silent_shots)
         cached = read_json(timeline_path)
         if cached and cached.get("audio_fp") == audio_fp and os.path.exists(out_wav) and not self.force:
             log(f"Audio chương đã có ({cached['total_duration_sec']:.1f}s), dùng cache.", "TTS")
@@ -363,11 +367,30 @@ class AudioBuilder:
         entries: List[Dict[str, Any]] = []
         warnings: List[Dict[str, Any]] = []
         cursor = 0
+        sample_count = 0
+        silent_windows = []
+
+        def insert_silence(position: int) -> None:
+            nonlocal cursor, sample_count
+            windows = (silent_shots or {}).get(position)
+            if not windows:
+                return
+            # Căn lên mốc ms kế tiếp để mẫu đầu của lời thoại sau không lọt vào shot im lặng.
+            cursor = (sample_count * 1000 + target_sr - 1) // target_sr
+            for shot_index, ms in windows:
+                end = cursor + ms
+                end_sample = round(end * target_sr / 1000)
+                pieces.append(np.zeros(end_sample - sample_count, dtype=np.float32))
+                sample_count = end_sample
+                silent_windows.append({"shot_index": shot_index, "start_ms": cursor, "end_ms": end})
+                cursor = end
+
         fade_ms = int(self.cfg.get("fade_ms", 10))
         for index, (chunk, chunk_voice, info) in enumerate(zip(chunks, chunk_voices, rendered)):
             samples, sr = read_wav(info["path"])
             if index == 0:
                 target_sr = sr
+            insert_silence(index)
             samples = apply_fade(resample(samples, sr, target_sr), target_sr, fade_ms)
             length = duration_ms(samples, target_sr)
             speaker_id = chunk.get("speaker_id") or None
@@ -399,8 +422,13 @@ class AudioBuilder:
             pieces.append(samples)
             pause = silence(int(chunk["pause_after_ms"]), target_sr)
             pieces.append(pause)
-            cursor += length + duration_ms(pause, target_sr)
+            sample_count += samples.size + pause.size
+            if silent_shots:
+                cursor = round(sample_count * 1000 / target_sr)
+            else:
+                cursor += length + duration_ms(pause, target_sr)
 
+        insert_silence(len(chunks))
         full = np.concatenate(pieces) if pieces else np.zeros(1, dtype=np.float32)
         write_wav(out_wav, full, target_sr)
         timeline = {
@@ -412,6 +440,8 @@ class AudioBuilder:
             "chunks": entries,
             "warnings": warnings,
         }
+        if silent_windows:
+            timeline["silent_shots"] = silent_windows
         write_json(timeline_path, timeline)
         if warnings:
             log(f"{len(warnings)} chunk vẫn có dấu hiệu đọc sai sau khi thử lại (xem report).", "Cảnh báo")

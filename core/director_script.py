@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, field
 import json
+import math
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -25,7 +26,7 @@ from core.utils import format_duration, read_json, write_json
 from core.vi_normalizer import normalize_for_tts
 
 SCHEMA_VERSION = 2
-SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
 V2_MAX_VISUAL_WORDS = 35
 V2_MAX_MOTION_WORDS = 25
 V2_MAX_CONTINUITY_WORDS = 15
@@ -288,6 +289,76 @@ MAX_CONSECUTIVE_EMPTY = 3
 MAX_EMPTY_RATIO = 0.5
 
 
+def _screenplay_lines(screenplay: dict) -> Dict[str, dict]:
+    """Giữ thứ tự xuất hiện, kể cả khi ID dòng không theo thứ tự từ điển."""
+    return {line["id"]: line for scene in screenplay["scenes"] for line in scene["lines"]}
+
+
+def _action_duration(shot: dict, lines: List[dict]) -> float:
+    if "duration_sec" in shot:
+        return shot["duration_sec"]
+    return sum(line["duration_sec"] for line in lines)
+
+
+class _LineCoverage:
+    """Theo dõi tham chiếu v3 xuyên qua ranh giới cảnh."""
+
+    def __init__(self, screenplay: dict):
+        self.lines = _screenplay_lines(screenplay)
+        self.order = {lid: i for i, lid in enumerate(self.lines)}
+        self.used: Set[str] = set()
+        self.last = -1
+
+    def check_shot(self, shot: dict, label: str, errors: List[str]) -> Tuple[str, float]:
+        if "text" in shot:
+            errors.append(f"{label}: v3 dùng line_ids, hãy bỏ shot.text.")
+        ids = shot.get("line_ids")
+        if not isinstance(ids, list) or not ids:
+            errors.append(f"{label}: line_ids phải là danh sách không rỗng.")
+            return "", 0.0
+        lines = []
+        for lid in ids:
+            if not isinstance(lid, str) or lid not in self.lines:
+                errors.append(f"{label}: ID dòng {lid!r} trong line_ids không tồn tại trong screenplay.")
+                continue
+            if lid in self.used:
+                errors.append(f"{label}: trùng ID dòng {lid!r} trong line_ids.")
+                continue
+            if self.order[lid] < self.last:
+                errors.append(f"{label}: line_ids sai thứ tự screenplay tại dòng {lid!r}.")
+            self.last = max(self.last, self.order[lid])
+            self.used.add(lid)
+            lines.append(self.lines[lid])
+        if not lines:
+            return "", 0.0
+
+        spoken = [line for line in lines if line["kind"] != "action"]
+        seconds = 0.0
+        for line in spoken or lines:
+            if line["kind"] != shot.get("kind"):
+                errors.append(f"{label}: kind phải là {line['kind']!r} theo dòng {line['id']}.")
+            speaker = line.get("speaker_id", "narrator")
+            if shot.get("speaker_id", "narrator") != speaker:
+                errors.append(f"{label}: speaker_id phải là {speaker!r} theo dòng {line['id']}.")
+            if spoken:
+                text = clean_for_match(line["text_vi"])
+                if not re.search(r"\w", text):
+                    errors.append(f"{label}: dòng {line['id']} không có từ đọc được cho TTS.")
+                seconds += SceneDirector.estimate_chunk_seconds({"display": text})
+        if not spoken:
+            duration = _action_duration(shot, lines)
+            if type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0.6:
+                errors.append(f"{label}: duration_sec của shot action phải là số hữu hạn từ 0.6 giây.")
+            else:
+                seconds = duration
+        return " ".join(line.get("text_vi") or line["visual_vi"] for line in lines), seconds
+
+    def check_missing(self, errors: List[str]) -> None:
+        missing = [lid for lid, line in self.lines.items() if line["kind"] != "action" and lid not in self.used]
+        if missing:
+            errors.append(f"Thiếu dòng có lời trong line_ids: {', '.join(missing)}.")
+
+
 def validate_director_script(
     data: Any,
     chapter_paragraphs: List[str],
@@ -295,8 +366,9 @@ def validate_director_script(
     chars: CharacterRegistry,
     locs: LocationRegistry,
     props: Optional[PropRegistry] = None,
+    screenplay: Optional[dict] = None,
 ) -> DirectorScriptResult:
-    """Kiểm tra toàn diện kịch bản đạo diễn ngoài (Schema v1 hoặc v2) đối chiếu với Story Bible và văn bản chương."""
+    """Đối chiếu với Bible và văn bản gốc (v1/v2) hoặc screenplay đã kiểm tra (v3)."""
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -312,7 +384,12 @@ def validate_director_script(
         errors.append(
             f"Trường 'schema_version' phải thuộc {list(SUPPORTED_SCHEMA_VERSIONS)} (nhận được: {version!r})."
         )
-    is_v2 = version == 2
+    if screenplay is not None and version != 3:
+        return DirectorScriptResult(False, ["director.source_mode=adapted yêu cầu schema_version: 3."])
+    if version == 3 and not screenplay:
+        return DirectorScriptResult(False, ["Schema v3 cần screenplay hợp lệ và director.source_mode=adapted."])
+    coverage = _LineCoverage(screenplay) if version == 3 else None
+    compact = version in (2, 3)
 
     ch_num = data.get("chapter")
     if not isinstance(ch_num, int) or isinstance(ch_num, bool) or ch_num < 1:
@@ -397,7 +474,7 @@ def validate_director_script(
         errors.append("Trường 'scenes' phải là danh sách có ít nhất 1 cảnh.")
         return DirectorScriptResult(ok=False, errors=errors, warnings=warnings, data=data)
 
-    chapter_text = cleaned_chapter_text(chapter_paragraphs)
+    chapter_text = "" if coverage else cleaned_chapter_text(chapter_paragraphs)
     scene_parts: List[Tuple[str, str]] = []
     flat_shots_for_framing: List[Tuple[str, str]] = []  # (label, shot_type)
     flat_pops: List[Tuple[str, str]] = []  # (label, population_mode)
@@ -413,7 +490,7 @@ def validate_director_script(
     est_seconds = 0.0
     target_ch = ch_num if isinstance(ch_num, int) and not isinstance(ch_num, bool) else (chapter or 1)
 
-    # Trạng thái kế thừa cho Schema v2 (scene defaults -> shot overrides)
+    # Trạng thái kế thừa cho Schema v2/v3 (scene defaults -> shot overrides)
     running_loc_id = ""
     running_loc_state = ""
     running_time_of_day: Optional[str] = None
@@ -473,10 +550,11 @@ def validate_director_script(
                     running_outfits[cid] = resolve_outfit_value(chars, cid, ov, target_ch)
 
         sc_text = scene.get("text")
-        if not isinstance(sc_text, str) or not sc_text.strip():
-            errors.append(f"{s_label}: thiếu hoặc rỗng trường 'text'.")
-            continue
-        scene_parts.append((s_label, sc_text))
+        if coverage is None:
+            if not isinstance(sc_text, str) or not sc_text.strip():
+                errors.append(f"{s_label}: thiếu hoặc rỗng trường 'text'.")
+                continue
+            scene_parts.append((s_label, sc_text))
 
         shots = scene.get("shots")
         if not isinstance(shots, list) or not shots:
@@ -492,7 +570,10 @@ def validate_director_script(
                 continue
 
             sh_text = shot.get("text")
-            if not isinstance(sh_text, str) or not sh_text.strip():
+            if coverage is not None:
+                sh_text, seconds = coverage.check_shot(shot, sh_label, errors)
+                est_seconds += seconds
+            elif not isinstance(sh_text, str) or not sh_text.strip():
                 errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'text'.")
             else:
                 shot_parts.append((sh_label, sh_text))
@@ -512,7 +593,7 @@ def validate_director_script(
                 kind_counts[kind] += 1
 
             # speaker_id
-            speaker_id = shot.get("speaker_id")
+            speaker_id = shot.get("speaker_id", "narrator" if coverage and kind == "action" else None)
             if not isinstance(speaker_id, str) or not speaker_id.strip():
                 errors.append(f"{sh_label}: thiếu hoặc rỗng trường 'speaker_id'.")
                 speaker_id = ""
@@ -555,7 +636,7 @@ def validate_director_script(
 
             # population_mode
             pop = shot.get("population_mode")
-            if is_v2 and pop is None and isinstance(raw_vis, list) and len(raw_vis) <= 2:
+            if compact and pop is None and isinstance(raw_vis, list) and len(raw_vis) <= 2:
                 pop = {0: "none", 1: "single", 2: "pair"}[len(raw_vis)]
             if not isinstance(pop, str) or pop not in VALID_POPULATION_MODES:
                 errors.append(
@@ -573,7 +654,7 @@ def validate_director_script(
 
             # lipsync
             lipsync = shot.get("lipsync")
-            if is_v2 and lipsync is None:
+            if compact and lipsync is None:
                 lipsync = False
             if not isinstance(lipsync, bool):
                 errors.append(f"{sh_label}: trường 'lipsync' phải là boolean (true/false).")
@@ -628,7 +709,7 @@ def validate_director_script(
 
             # outfits_en (v1: bắt buộc trên mỗi shot; v2: kế thừa từ scene/outfit_by_character/shot trước)
             raw_outfits = shot.get("outfits_en")
-            if is_v2 and raw_outfits is None:
+            if compact and raw_outfits is None:
                 raw_outfits_dict: Dict[str, Any] = {}
             elif not isinstance(raw_outfits, dict):
                 errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường 'outfits_en' (phải là JSON object).")
@@ -643,13 +724,13 @@ def validate_director_script(
                         errors.append(f"{sh_label}: trang phục của '{cid}' trong 'outfits_en' không được rỗng.")
                         continue
                     resolved_ov = resolve_outfit_value(chars, cid, ov, target_ch)
-                    if is_v2:
+                    if compact:
                         running_outfits[cid] = resolved_ov
                         if bool(shot.get("outfit_changed")) or bool(OUTFIT_CHANGE_RE.search(str(sh_text or ""))):
                             resolved_chapter_outfits[cid] = resolved_ov
 
             for cid in visible:
-                if not is_v2:
+                if not compact:
                     if isinstance(raw_outfits, dict) and (cid not in raw_outfits_dict or not str(raw_outfits_dict.get(cid) or "").strip()):
                         errors.append(
                             f"{sh_label}: nhân vật hiển thị '{cid}' bị thiếu mô tả trang phục trong 'outfits_en'."
@@ -692,21 +773,21 @@ def validate_director_script(
 
             # positions_en, eyeline_en, expression_en (v2 cho phép bỏ trống khi không đổi / population_mode='none')
             for key in ("positions_en", "eyeline_en", "expression_en"):
-                if is_v2 and key not in shot:
+                if compact and key not in shot:
                     continue
                 if key not in shot or not isinstance(shot.get(key), str):
                     errors.append(f"{sh_label}: thiếu hoặc sai kiểu trường '{key}' (phải là chuỗi).")
 
             # props_en (v2 cho phép bỏ qua nếu shot không có đạo cụ)
             if "props_en" not in shot:
-                if not is_v2:
+                if not compact:
                     errors.append(f"{sh_label}: thiếu trường 'props_en' (dùng '' hoặc [] nếu không có đạo cụ).")
             else:
                 _parse_props_en(shot.get("props_en"), props, sh_label, errors)
 
             # location_id, location_state_en & time_of_day (v2 kế thừa từ scene / shot trước)
             raw_loc_id = shot.get("location_id")
-            if is_v2 and (raw_loc_id is None or raw_loc_id == ""):
+            if compact and (raw_loc_id is None or raw_loc_id == ""):
                 eff_loc_id = running_loc_id
                 if not eff_loc_id:
                     errors.append(f"{sh_label}: thiếu 'location_id' (và không kế thừa được từ cảnh/shot trước).")
@@ -731,7 +812,7 @@ def validate_director_script(
                             )
 
             raw_loc_state = shot.get("location_state_en")
-            if is_v2 and (raw_loc_state is None or raw_loc_state == ""):
+            if compact and (raw_loc_state is None or raw_loc_state == ""):
                 if not running_loc_state:
                     errors.append(
                         f"{sh_label}: thiếu 'location_state_en' (và không kế thừa được từ cảnh/shot trước)."
@@ -778,7 +859,7 @@ def validate_director_script(
             # Các trường tiếng Anh bắt buộc không rỗng
             req_keys = (
                 ("camera_motion_en", "action_start_en", "action_end_en", "motion_prompt_en")
-                if is_v2
+                if compact
                 else ("camera_motion_en", "action_start_en", "action_end_en", "image_prompt_en", "motion_prompt_en")
             )
             for req_key in req_keys:
@@ -786,11 +867,11 @@ def validate_director_script(
                 if not isinstance(val, str) or not val.strip():
                     errors.append(f"{sh_label}: thiếu hoặc rỗng trường '{req_key}'.")
 
-            if is_v2:
+            if compact:
                 has_vis = "visual_en" in shot
                 has_img = "image_prompt_en" in shot
                 if not has_vis and not has_img:
-                    errors.append(f"{sh_label}: Schema v2 yêu cầu trường 'visual_en' (ngắn <= {V2_MAX_VISUAL_WORDS} từ) hoặc 'image_prompt_en'.")
+                    errors.append(f"{sh_label}: Schema v{version} yêu cầu trường 'visual_en' (ngắn <= {V2_MAX_VISUAL_WORDS} từ) hoặc 'image_prompt_en'.")
                 else:
                     if has_vis:
                         vis_val = shot.get("visual_en")
@@ -805,11 +886,11 @@ def validate_director_script(
                 mp_val = shot.get("motion_prompt_en")
                 if isinstance(mp_val, str) and _word_count(mp_val) > V2_MAX_MOTION_WORDS:
                     warnings.append(
-                        f"{sh_label}: 'motion_prompt_en' dài {_word_count(mp_val)} từ (khuyến nghị <= {V2_MAX_MOTION_WORDS} từ trong Schema v2)."
+                        f"{sh_label}: 'motion_prompt_en' dài {_word_count(mp_val)} từ (khuyến nghị <= {V2_MAX_MOTION_WORDS} từ trong Schema v{version})."
                     )
 
             # continuity_note
-            if is_v2:
+            if compact:
                 if "continuity_note" in shot:
                     cn_val = shot.get("continuity_note")
                     if not isinstance(cn_val, str):
@@ -839,7 +920,9 @@ def validate_director_script(
                 errors.append(shot_err)
 
     # Đối chiếu ghép các cảnh == văn bản chương đã làm sạch
-    if scene_parts and chapter_text:
+    if coverage is not None:
+        coverage.check_missing(errors)
+    elif scene_parts and chapter_text:
         chap_err = _match_contiguous_spans(scene_parts, chapter_text, "văn bản chương đã làm sạch")
         if chap_err:
             errors.append(chap_err)
@@ -907,6 +990,7 @@ def load_and_validate_director_script(
     chars: CharacterRegistry,
     locs: LocationRegistry,
     props: Optional[PropRegistry] = None,
+    screenplay: Optional[dict] = None,
 ) -> DirectorScriptResult:
     """Đọc file JSON kịch bản đạo diễn ngoài và kiểm tra tính hợp lệ."""
     if not filepath or not os.path.isfile(filepath):
@@ -922,12 +1006,12 @@ def load_and_validate_director_script(
             ok=False,
             errors=[f"Lỗi cú pháp JSON tại {filepath} (dòng {exc.lineno}, cột {exc.colno}): {exc.msg}"],
         )
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return DirectorScriptResult(
             ok=False,
             errors=[f"Không đọc được file {filepath}: {exc}"],
         )
-    return validate_director_script(data, chapter_paragraphs, chapter, chars, locs, props)
+    return validate_director_script(data, chapter_paragraphs, chapter, chars, locs, props, screenplay)
 
 
 # ------------------------------------------------------- convert to pipeline
@@ -1054,8 +1138,9 @@ def convert_director_script(
     props: Optional[PropRegistry] = None,
     tts_cfg: Optional[Dict[str, Any]] = None,
     glossary: Optional[Dict[str, str]] = None,
+    screenplay: Optional[dict] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Chuyển kịch bản đạo diễn ngoài (Schema v1/v2) đã hợp lệ sang `(directed_scenes, tts_chunks)` chuẩn pipeline."""
+    """Chuyển kịch bản đã hợp lệ sang danh sách cảnh và chunk TTS chuẩn pipeline."""
     tts_cfg = tts_cfg or {}
     max_chars = int(tts_cfg.get("max_chars", 160))
     merge_sentences = bool(tts_cfg.get("merge_sentences", True))
@@ -1063,7 +1148,13 @@ def convert_director_script(
     pause_table.update(tts_cfg.get("pauses_ms") or {})
 
     version = int(data.get("schema_version") or 1)
-    is_v2 = version == 2
+    compact = version in (2, 3)
+    if version == 3 and not screenplay:
+        raise ValueError("Schema v3 cần screenplay hợp lệ.")
+    line_map = _screenplay_lines(screenplay) if version == 3 else None
+    last_spoken_id = None
+    if line_map is not None:
+        last_spoken_id = next((lid for lid in reversed(line_map) if line_map[lid]["kind"] != "action"), None)
 
     raw_obc = data.get("outfit_by_character") or {}
     chapter_outfits = {
@@ -1072,7 +1163,7 @@ def convert_director_script(
         if cid in chars.characters and str(val or "").strip()
     }
 
-    joined_chapter, para_ends = _paragraph_end_offsets(chapter_paragraphs)
+    joined_chapter, para_ends = _paragraph_end_offsets(chapter_paragraphs) if line_map is None else ("", set())
     cursor = 0
 
     all_chunks: List[Dict[str, Any]] = []
@@ -1080,7 +1171,7 @@ def convert_director_script(
     global_shot_index = 0
     para_counter = 0
 
-    # Trạng thái kế thừa liên cảnh / liên shot cho Schema v2
+    # Trạng thái kế thừa liên cảnh / liên shot cho Schema v2/v3
     running_loc_id: Optional[str] = None
     running_loc_state = ""
     running_time_of_day: Optional[str] = None
@@ -1108,37 +1199,57 @@ def convert_director_script(
 
         for sh_in_scene, shot in enumerate(scene.get("shots") or [], start=1):
             global_shot_index += 1
-            raw_text = str(shot.get("text") or "")
-            cleaned_shot = clean_for_match(raw_text)
-
-            # Xác định shot này có kết thúc đúng ranh giới đoạn văn chương không.
-            while cursor < len(joined_chapter) and joined_chapter[cursor] == " ":
-                cursor += 1
-            if cleaned_shot and joined_chapter.startswith(cleaned_shot, cursor):
-                cursor += len(cleaned_shot)
-            ends_para = cursor in para_ends
-
             kind = str(shot.get("kind") or "narration")
             raw_speaker = str(shot.get("speaker_id") or "").strip()
             char_speaker = raw_speaker if raw_speaker in chars.characters else None
 
-            shot_chunks, para_counter = _build_chunks_for_shot(
-                shot_text=raw_text,
-                shot_kind=kind,
-                shot_speaker_id=char_speaker,
-                chars=chars,
-                max_chars=max_chars,
-                merge_sentences=merge_sentences,
-                pause_table=pause_table,
-                glossary=glossary,
-                is_chapter_start=(global_shot_index == 1),
-                ends_paragraph=ends_para,
-                para_index_start=para_counter,
-            )
+            if line_map is not None:
+                lines = [line_map[lid] for lid in shot["line_ids"]]
+                spoken = [line for line in lines if line["kind"] != "action"]
+                cleaned_shot = ""
+                ends_para = True
+            else:
+                raw_text = str(shot.get("text") or "")
+                cleaned_shot = clean_for_match(raw_text)
+                while cursor < len(joined_chapter) and joined_chapter[cursor] == " ":
+                    cursor += 1
+                if cleaned_shot and joined_chapter.startswith(cleaned_shot, cursor):
+                    cursor += len(cleaned_shot)
+                ends_para = cursor in para_ends
+                spoken = [{"text_vi": raw_text, "kind": kind, "speaker_id": char_speaker}]
+
+            shot_chunks = []
+            for line in spoken:
+                line_chunks, para_counter = _build_chunks_for_shot(
+                    shot_text=line["text_vi"],
+                    shot_kind=line["kind"],
+                    shot_speaker_id=line["speaker_id"],
+                    chars=chars,
+                    max_chars=max_chars,
+                    merge_sentences=merge_sentences,
+                    pause_table=pause_table,
+                    glossary=glossary,
+                    is_chapter_start=(global_shot_index == 1 and not shot_chunks),
+                    ends_paragraph=ends_para,
+                    para_index_start=para_counter,
+                )
+                if line_map is not None:
+                    if not line_chunks:
+                        raise ValueError(
+                            f"Dòng {line['id']} không tạo được chunk TTS từ text_vi. "
+                            f"Hãy sửa screenplay hoặc chạy lại adapt-batch cho chương {chapter} với --force."
+                        )
+                    for chunk in line_chunks:
+                        chunk.update(line_id=line["id"], kind=line["kind"], speaker_id=line["speaker_id"])
+                    if line["id"] == last_spoken_id:
+                        # Tính cả nhịp nghỉ cuối chương dù còn shot không lời phía sau.
+                        last = line_chunks[-1]
+                        last["pause_after_ms"] = max(last["pause_after_ms"], 800)
+                shot_chunks.extend(line_chunks)
             for ch in shot_chunks:
                 ch["id"] = len(all_chunks)
                 all_chunks.append(ch)
-            if sh_in_scene == 1 and s_idx > 1 and shot_chunks:
+            if (sh_in_scene == 1 or (line_map is not None and not scene_chunk_ids)) and s_idx > 1 and shot_chunks:
                 shot_chunks[0]["scene_break_before"] = True
 
             visible = [str(c).strip() for c in (shot.get("visible_character_ids") or []) if str(c).strip() in chars.characters][:2]
@@ -1149,7 +1260,7 @@ def convert_director_script(
             focus = visual_speaker or (char_speaker if char_speaker in visible else (visible[0] if visible else None))
 
             raw_outfits = shot.get("outfits_en") if isinstance(shot.get("outfits_en"), dict) else {}
-            if is_v2:
+            if compact:
                 for cid, ov in raw_outfits.items():
                     if cid in chars.characters and isinstance(ov, str) and ov.strip():
                         running_outfits[cid] = resolve_outfit_value(chars, cid, ov, chapter)
@@ -1171,7 +1282,7 @@ def convert_director_script(
             if shot_loc:
                 loc_id: Optional[str] = shot_loc if shot_loc in locs.locations else (locs.resolve(shot_loc) or shot_loc)
                 running_loc_id = loc_id
-            elif is_v2:
+            elif compact:
                 loc_id = running_loc_id
             else:
                 loc_id = str(scene.get("location_id") or "").strip() or None
@@ -1182,7 +1293,7 @@ def convert_director_script(
             if shot_loc_state:
                 loc_state_en = shot_loc_state
                 running_loc_state = shot_loc_state
-            elif is_v2:
+            elif compact:
                 loc_state_en = running_loc_state
             else:
                 loc_state_en = sc_loc_state
@@ -1191,7 +1302,7 @@ def convert_director_script(
             if shot_tod in VALID_TIMES:
                 explicit_tod: Optional[str] = shot_tod
                 running_time_of_day = shot_tod
-            elif is_v2:
+            elif compact:
                 explicit_tod = running_time_of_day
             else:
                 explicit_tod = sc_tod if sc_tod in VALID_TIMES else None
@@ -1294,6 +1405,11 @@ def convert_director_script(
                 "estimated_sec": est_sec,
                 "meta": meta,
             }
+            if line_map is not None:
+                shot_obj["line_ids"] = shot["line_ids"]
+                if not spoken:
+                    seconds = _action_duration(shot, lines)
+                    shot_obj.update(estimated_sec=seconds, duration_sec=seconds)
             scene_shots.append(shot_obj)
             scene_chunk_ids.extend(shot_chunk_ids)
             scene_audio_chunks.extend(shot_chunks)
@@ -1310,7 +1426,7 @@ def convert_director_script(
             }
         )
 
-    if all_chunks:
+    if all_chunks and line_map is None:
         all_chunks[-1]["pause_after_ms"] = max(all_chunks[-1]["pause_after_ms"], 800)
 
     return directed_scenes, all_chunks
@@ -1655,6 +1771,7 @@ def filter_slim_bible(
     prev_state: Optional[Dict[str, Any]] = None,
     prev_summary: Optional[Dict[str, Any]] = None,
     max_main_characters: int = DEFAULT_MAX_MAIN_CHARS,
+    screenplay: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """Lọc Story Bible tinh gọn chỉ gồm nhân vật, địa điểm, đạo cụ liên quan đến chương này.
 
@@ -1672,6 +1789,15 @@ def filter_slim_bible(
     carry_chars: List[str] = []
     carry_locs: List[str] = []
     carry_props: List[str] = []
+    if screenplay is not None:
+        for scene in screenplay["scenes"]:
+            lid = scene.get("location_id")
+            if isinstance(lid, str) and lid in locs.locations and lid not in carry_locs:
+                carry_locs.append(lid)
+            for line in scene["lines"]:
+                cid = line.get("speaker_id")
+                if cid in chars.characters and cid not in carry_chars:
+                    carry_chars.append(cid)
 
     if isinstance(prev_state, dict):
         for cid in (
@@ -1811,30 +1937,44 @@ def _format_compact_json_lines(items: List[Dict[str, Any]]) -> str:
     return "[\n" + ",\n".join(json.dumps(it, ensure_ascii=False, separators=(",", ":")) for it in items) + "\n]"
 
 
-def _compact_schema_v2_reference() -> str:
-    """Bản tóm lược gọn nhẹ Schema v2 nhúng trong prompt pack (chi tiết đầy đủ ở `docs/DIRECTOR_SCRIPT.md`)."""
+def _compact_schema_reference(version: int = 2) -> str:
+    """Luật nguồn riêng cho từng schema, cùng bộ luật hình ảnh."""
+    scene_text = "`text`, "
+    source_field = "`text` (khớp nguyên văn 100%)"
+    source_rule = "Toàn vẹn văn bản 100%: ghép `scene.text` == văn bản chương; ghép `shot.text` == `scene.text`."
+    if version == 3:
+        scene_text = ""
+        source_field = '`line_ids` (mảng ID dòng không rỗng, ví dụ ["s1l01"])'
+        source_rule = (
+            "Không ghi `text` ở cảnh hay shot. Dùng ID theo thứ tự dòng trong screenplay xuyên suốt chương. "
+            "Không lặp ID, không tự tạo ID. Mỗi dòng có lời phải xuất hiện đúng một lần. "
+            "Các dòng có lời trong một shot phải cùng `kind` và `speaker_id` với shot. "
+            "Có thể gộp action vào shot có lời, chỉ minh họa visual_vi. Shot chỉ gồm action đặt "
+            "`kind: action`, `speaker_id: narrator` nếu dòng không có người nói, `duration_sec` bằng tổng "
+            "thời lượng các dòng action. Shot này không có TTS."
+        )
     return (
-        "Xuất **JSON chuẩn Schema v2 (`schema_version: 2`)**, khuyến khích **minified JSON** (không thụt lề thừa) để tiết kiệm 35–45% token.\n\n"
+        f"Xuất **JSON chuẩn Schema v{version} (`schema_version: {version}`)**, khuyến khích **minified JSON** (không thụt lề thừa) để tiết kiệm 35–45% token.\n\n"
         "### Root Object\n"
-        "- `schema_version`: `2`\n"
+        f"- `schema_version`: `{version}`\n"
         "- `chapter`: số chương (`int`), `title`, `summary_vi` (2–4 câu tiếng Việt)\n"
         "- `characters_present`: `[char_id]`, `location_ids`: `[loc_id]`, `props_present`: `[prop_id]` (tùy chọn)\n"
         "- `outfit_by_character`: `{char_id: outfit_id_hoặc_mô_tả_EN}` (ưu tiên dùng `outfit_id` trong Slim Bible)\n"
-        "- `scenes`: danh sách cảnh (`scene_index`, `text`, mặc định cấp cảnh: `location_id`, `location_state_en`, `time_of_day`, `outfits_en`, `summary_vi`, `shots`)\n\n"
+        f"- `scenes`: danh sách cảnh (`scene_index`, {scene_text}mặc định cấp cảnh: `location_id`, `location_state_en`, `time_of_day`, `outfits_en`, `summary_vi`, `shots`)\n\n"
         "### Kế thừa mặc định cấp cảnh -> shot (chỉ ghi ở shot khi THAY ĐỔI)\n"
         "- Cảnh khai báo mặc định `location_id`, `location_state_en`, `time_of_day` (`day|night|dawn|dusk|indoor`), `outfits_en`.\n"
         "- Shot chỉ cần ghi lại các trường đó khi thay đổi (vd: đổi địa điểm, đổi ánh sáng, hoặc đổi trang phục kèm `outfit_changed: true`).\n"
         "- `outfits_en`, `props_en`, `lipsync` (mặc định `false`), `continuity_note` (mặc định `\"\"`), `positions_en`/`eyeline_en`/`expression_en` (khi `population_mode:\"none\"`) có thể bỏ qua nếu không dùng.\n\n"
-        "### Trường từng shot (v2)\n"
-        "- Bắt buộc: `text` (khớp nguyên văn 100%), `kind` (`narration|dialogue|inner_thought|system_voice|action`), `speaker_id` (`char_id|narrator|system`), `visible_character_ids` (tối đa 2), `population_mode` (`none|single|pair`), `shot_type` (`wide_shot|medium_shot|close_up|over_shoulder|insert|low_angle|high_angle|profile`), `camera_motion_en`, `action_start_en`, `action_end_en`, `visual_en`, `motion_prompt_en`.\n"
+        f"### Trường từng shot (v{version})\n"
+        f"- Bắt buộc: {source_field}, `kind` (`narration|dialogue|inner_thought|system_voice|action`), `speaker_id` (`char_id|narrator|system`), `visible_character_ids` (tối đa 2), `population_mode` (`none|single|pair`), `shot_type` (`wide_shot|medium_shot|close_up|over_shoulder|insert|low_angle|high_angle|profile`), `camera_motion_en`, `action_start_en`, `action_end_en`, `visual_en`, `motion_prompt_en`.\n"
         "- Khi có nhân vật: `positions_en` (bắt buộc cho `pair`), `eyeline_en`, `expression_en`. Khi có đạo cụ: `props_en` (chuỗi hoặc `[{\"prop_id\",\"name_en\",\"state_en\"}]`).\n"
         "- **Giới hạn gọn để tiết kiệm token:**\n"
         f"  - `visual_en` (**<= {V2_MAX_VISUAL_WORDS} từ**): CHỈ ghi chi tiết thị giác riêng của shot chưa có trong các trường cấu trúc. KHÔNG lặp lại trang phục, vị trí, địa điểm, ánh sáng, ngoại hình hay style (`compile()` tự ghép đủ).\n"
         f"  - `motion_prompt_en` (**<= {V2_MAX_MOTION_WORDS} từ**): quán tính áo/tóc/môi trường sống động (cấm `subtle breathing`).\n"
         f"  - `continuity_note` (**<= {V2_MAX_CONTINUITY_WORDS} từ**): ghi ngắn nối hành động/trạng thái từ shot trước.\n"
-        "- `image_prompt_en`: tùy chọn (bỏ qua trong v2).\n\n"
+        f"- `image_prompt_en`: tùy chọn (bỏ qua trong v{version}).\n\n"
         "### 9 Luật sắt bắt buộc\n"
-        "1. Toàn vẹn văn bản 100%: ghép `scene.text` == văn bản chương; ghép `shot.text` == `scene.text`.\n"
+        f"1. {source_rule}\n"
         "2. Chỉ dùng ID có trong Story Bible ở mục 3.\n"
         "3. `inner_thought` (`lipsync: false`, chỉ vẽ người nghĩ hoặc `[]`); `system_voice` (`speaker_id: \"system\"`, `lipsync: false`, cấm UI game).\n"
         "4. `dialogue`: `speaker_id` phải trong `visible_character_ids`; `lipsync: true` CHỈ khi `population_mode: \"single\"`.\n"
@@ -1855,7 +1995,7 @@ def _load_schema_doc(repo_root: str) -> str:
                 return handle.read().strip()
         except OSError:
             pass
-    return _compact_schema_v2_reference()
+    return _compact_schema_reference()
 
 
 def _trim_state_for_pack(state: Dict[str, Any], max_chars: int = 6000) -> Dict[str, Any]:
@@ -1880,8 +2020,9 @@ def build_director_pack(
     series: Dict[str, Any],
     repo_root: str,
     max_main_characters: int = DEFAULT_MAX_MAIN_CHARS,
+    screenplay: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, Any]]:
-    """Tạo file prompt pack tinh gọn `projects/<slug>/director/Chuong_XXXX.prompt.md` cho LLM đạo diễn ngoài (Schema v2)."""
+    """Tạo prompt v2 từ chương gốc hoặc v3 từ screenplay đã kiểm tra."""
     with open(chapter_path, "r", encoding="utf-8") as handle:
         raw_text = handle.read()
     paragraphs = cleaned_chapter_paragraphs(raw_text)
@@ -1889,7 +2030,9 @@ def build_director_pack(
         raise RuntimeError(f"Chương {chapter} rỗng sau khi làm sạch ({chapter_path}).")
 
     title = chapter_title(paragraphs) or f"Chương {chapter}"
-    cleaned_body = "\n\n".join(paragraphs)
+    version = 3 if screenplay is not None else 2
+    cleaned_body = (json.dumps(screenplay, ensure_ascii=False, separators=(",", ":"))
+                    if screenplay is not None else "\n\n".join(paragraphs))
 
     chars_reg = CharacterRegistry(project.characters_path)
     locs_reg = LocationRegistry(project.locations_path)
@@ -1923,6 +2066,7 @@ def build_director_pack(
         prev_state=prev_state,
         prev_summary=prev_summary or None,
         max_main_characters=max_main_characters,
+        screenplay=screenplay,
     )
 
     target_filename = f"Chuong_{chapter:04d}.director.json"
@@ -1936,7 +2080,7 @@ def build_director_pack(
         "## 1. Thông tin chương & phong cách",
         f"- **Dự án:** `{project.slug}` ({series.get('title') or project.slug})",
         f"- **Chương:** `{chapter}` — `{title}`",
-        f"- **Đầu ra:** `{target_filename}` (**Schema v2**, khuyến khích minified JSON)",
+        f"- **Đầu ra:** `{target_filename}` (**Schema v{version}**, khuyến khích minified JSON)",
         f"- **Thể loại / Phong cách:** `{style.get('id') or series.get('genre', '')}` | `{series.get('art_style', 'donghua_3d')}`",
         f"- **Thế giới / Thời đại:** {series.get('setting_en') or style.get('world_en', '')} | {series.get('era_en') or '(theo thể loại)'}",
         f"- **Director rules:** {style.get('director_rules_en', '')}",
@@ -1984,14 +2128,15 @@ def build_director_pack(
         _format_compact_json_lines(slim["props"]),
         "```",
         "",
-        "## 4. Văn bản chương đã làm sạch (BẮT BUỘC giữ nguyên văn 100%, không thêm/bớt từ)",
-        "```text",
+        (f"## 4. Screenplay chuyển thể (Chuong_{chapter:04d}.screenplay.json)" if version == 3 else
+         "## 4. Văn bản chương đã làm sạch (BẮT BUỘC giữ nguyên văn 100%, không thêm/bớt từ)"),
+        "```json" if version == 3 else "```text",
         cleaned_body,
         "```",
         "",
-        "## 5. Tóm lược Schema v2 & 8 Luật sắt (`docs/DIRECTOR_SCRIPT.md`)",
+        f"## 5. Tóm lược Schema v{version} & 9 Luật sắt (`docs/DIRECTOR_SCRIPT.md`)",
         "",
-        _compact_schema_v2_reference(),
+        _compact_schema_reference(version),
         "",
     ])
 

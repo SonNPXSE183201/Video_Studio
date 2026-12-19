@@ -33,6 +33,7 @@ class AdaptResult:
     errors: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     stats: Dict[str, Any] = field(default_factory=dict)
+    screenplay: Optional[dict] = None
 
 
 def split_paragraphs_with_pid(raw_text: str) -> List[Dict[str, str]]:
@@ -339,7 +340,23 @@ def load_and_validate_adaptation(project: Project, chapter: int, cfg: Optional[d
         if not usable:
             result.stats.pop("missing_important_beats", None)
         stats.update(result.stats)
-    return AdaptResult(not errors, errors, warnings, stats)
+    return AdaptResult(not errors, errors, warnings, stats, files.get("screenplay") if not errors else None)
+
+
+def director_screenplay(project: Project, chapter: int, cfg: dict) -> Optional[dict]:
+    """Trả đúng bản screenplay đã kiểm tra, hoặc None khi đạo diễn theo nguyên văn."""
+    mode = (cfg.get("director") or {}).get("source_mode", "verbatim")
+    if mode == "verbatim":
+        return None
+    if mode != "adapted":
+        raise ValueError("director.source_mode phải là verbatim hoặc adapted.")
+    result = load_and_validate_adaptation(project, chapter, cfg.get("adapt", {}))
+    if not result.ok or result.screenplay is None:
+        raise ValueError(
+            f"Chuyển thể chương {chapter} chưa hợp lệ. Chạy python studio.py adapt-batch {project.slug} --ch {chapter}\n"
+            + "\n".join(result.errors)
+        )
+    return result.screenplay
 
 
 def format_adaptation_report(project: Project, result: AdaptResult) -> str:

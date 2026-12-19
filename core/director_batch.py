@@ -7,6 +7,7 @@ import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from core.adaptation import director_screenplay
 from core.character_registry import CharacterRegistry
 from core.director_script import (
     build_director_pack,
@@ -140,10 +141,12 @@ def _build_initial_prompt(
     rules_path: str,
     pack_path: str,
     output_path: str,
+    version: int = 2,
 ) -> str:
+    sources = _posix_path(pack_path) if version == 3 else f"{_posix_path(rules_path)} and {_posix_path(pack_path)}"
     return (
-        f"Read {_posix_path(rules_path)} and {_posix_path(pack_path)}. "
-        f"Write a valid Schema v2 compact director script JSON for chapter {chapter} to {_posix_path(output_path)}, "
+        f"Read {sources}. "
+        f"Write a valid Schema v{version} compact director script JSON for chapter {chapter} to {_posix_path(output_path)}, "
         f"then verify it with: python studio.py director-check {slug} --ch {chapter}"
     )
 
@@ -156,14 +159,16 @@ def _build_retry_prompt(
     output_path: str,
     errors: List[str],
     attempt: int,
+    version: int = 2,
 ) -> str:
+    sources = _posix_path(pack_path) if version == 3 else f"{_posix_path(rules_path)} and the chapter pack in {_posix_path(pack_path)}"
     err_lines = "\n".join(f"- {e}" for e in errors[:40]) or "- Output file missing or invalid JSON."
     return (
         f"Fix the existing director script file {_posix_path(output_path)} for chapter {chapter} "
         f"(retry attempt {attempt}).\n"
-        f"Follow all rules in {_posix_path(rules_path)} and the chapter pack in {_posix_path(pack_path)}.\n"
+        f"Follow all rules in {sources}.\n"
         f"Do NOT drop valid scenes/shots unnecessarily; fix every validation error below and overwrite "
-        f"{_posix_path(output_path)} with valid Schema v2 compact JSON:\n\n"
+        f"{_posix_path(output_path)} with valid Schema v{version} compact JSON:\n\n"
         f"{err_lines}\n\n"
         f"After fixing, ensure `python studio.py director-check {slug} --ch {chapter}` passes with zero errors."
     )
@@ -234,8 +239,12 @@ def run_director_batch(
             else os.path.join(project.director_dir, f"Chuong_{ch:04d}.state.json")
         )
         chapter_path = project.chapter_file(ch)
-        if not chapter_path:
-            err_msg = f"Không tìm thấy file chương {ch} trong {project.chapters_dir}"
+        try:
+            if not chapter_path:
+                raise ValueError(f"Không tìm thấy file chương {ch} trong {project.chapters_dir}")
+            screenplay = director_screenplay(project, ch, cfg)
+        except ValueError as exc:
+            err_msg = str(exc)
             print(f"[XX] {err_msg}")
             _append_batch_log(
                 log_path,
@@ -268,7 +277,7 @@ def run_director_batch(
         # --skip-existing: bỏ qua chương đã có kịch bản hợp lệ (và bảo đảm state.json tồn tại cho chương sau)
         if skip_existing and os.path.isfile(output_path):
             existing_res = load_and_validate_director_script(
-                output_path, paragraphs, chapter=ch, chars=chars, locs=locs, props=props
+                output_path, paragraphs, chapter=ch, chars=chars, locs=locs, props=props, screenplay=screenplay
             )
             if existing_res.ok and existing_res.data is not None:
                 if not os.path.isfile(state_path):
@@ -288,8 +297,12 @@ def run_director_batch(
             art=art,
             series=series,
             repo_root=repo_root,
+            screenplay=screenplay,
         )
-        input_chars = int(pack_info["pack_chars"]) + rules_chars
+        # tools/agy_director_prompt.md yêu cầu nguyên văn v2. Pack v3 đã chứa đủ luật.
+        version = 3 if screenplay is not None else 2
+        chapter_rules = pack_path if version == 3 else rules_path
+        input_chars = int(pack_info["pack_chars"]) + (0 if version == 3 else rules_chars)
         input_tokens_est = estimate_tokens(input_chars)
         print(
             f"\n=== Chương {ch}/{ordered_chapters[-1]} ({pack_info['title']}) | "
@@ -306,11 +319,11 @@ def run_director_batch(
         for attempt in range(1, max_attempts + 1):
             attempts_used = attempt
             if attempt == 1:
-                prompt_text = _build_initial_prompt(project.slug, ch, rules_path, pack_path, output_path)
+                prompt_text = _build_initial_prompt(project.slug, ch, chapter_rules, pack_path, output_path, version)
             else:
                 print(f"[Thử lại {attempt - 1}/{max(0, int(retries))}] Chương {ch}: gửi {len(last_errors)} lỗi cho agent sửa file hiện có...")
                 prompt_text = _build_retry_prompt(
-                    project.slug, ch, rules_path, pack_path, output_path, last_errors, attempt - 1
+                    project.slug, ch, chapter_rules, pack_path, output_path, last_errors, attempt - 1, version
                 )
 
             fd, tmp_prompt_file = tempfile.mkstemp(
@@ -325,7 +338,7 @@ def run_director_batch(
                     prompt_text=prompt_text,
                     pack_path=pack_path,
                     output_path=output_path,
-                    rules_path=rules_path,
+                    rules_path=chapter_rules,
                     prompt_file=tmp_prompt_file,
                     chapter=ch,
                 )
@@ -336,7 +349,7 @@ def run_director_batch(
                         "AI_STUDIO_CHAPTER": str(ch),
                         "AI_STUDIO_PACK_FILE": pack_path,
                         "AI_STUDIO_OUTPUT_FILE": output_path,
-                        "AI_STUDIO_RULES_FILE": rules_path,
+                        "AI_STUDIO_RULES_FILE": chapter_rules,
                         "AI_STUDIO_PROMPT_FILE": tmp_prompt_file,
                         "AI_STUDIO_ATTEMPT": str(attempt),
                     }
@@ -363,7 +376,7 @@ def run_director_batch(
 
                 # 3. director-check
                 last_result = load_and_validate_director_script(
-                    output_path, paragraphs, chapter=ch, chars=chars, locs=locs, props=props
+                    output_path, paragraphs, chapter=ch, chars=chars, locs=locs, props=props, screenplay=screenplay
                 )
                 if last_result.ok:
                     break

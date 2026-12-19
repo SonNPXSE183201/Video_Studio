@@ -8,6 +8,7 @@ import traceback
 import numpy as np
 from typing import Any, Dict, List, Optional, Set
 
+from core.adaptation import director_screenplay
 from core.asr_checker import ASRChecker, collect_ignore_terms
 from core.audio_builder import AudioBuilder
 from core.audio_utils import extract_speaker_track, speaker_intervals
@@ -305,6 +306,7 @@ class Studio:
         if getattr(self.tts, "backend", "omnivoice") == "vieneu":
             mode = str(
                 self.opt.get("voice_mode")
+                or ("per_character" if self.cfg.get("director", {}).get("source_mode") == "adapted" else None)
                 or series_voice.get("mode")
                 or self.cfg.get("tts", {}).get("voice_mode", "single")
             ).strip().lower()
@@ -440,6 +442,10 @@ class Studio:
 
     # ============================================================ chapter
     def process_chapter(self, number: int, path: str) -> None:
+        try:
+            screenplay = director_screenplay(self.project, number, self.cfg)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
         work = self.project.chapter_dir(number)
         self._pull_checkpoint(number, work)
         state = self.project.load_chapter_state(number)
@@ -457,13 +463,6 @@ class Studio:
             self.chars.upsert_from_analysis({"canonical_name": item["name"], "description_source": item["description"]}, number)
 
         tts_cfg = self.cfg.get("tts", {})
-        chunks = build_chunks(
-            paragraphs,
-            max_chars=int(tts_cfg.get("max_chars", 160)),
-            merge_sentences=bool(tts_cfg.get("merge_sentences", True)),
-            pauses=tts_cfg.get("pauses_ms"),
-            glossary=self.project.load_glossary(),
-        )
 
         # ---------------- 1. đạo diễn
         director = self.director()
@@ -478,10 +477,17 @@ class Studio:
 
         script_path = self.project.find_director_script(number, path)
         used_external = False
+        hint = f"Chạy python studio.py director-batch {self.project.slug} --ch {number}"
+        if screenplay is not None and not script_path:
+            raise RuntimeError(f"Thiếu kịch bản đạo diễn v3 cho chương {number}. {hint}")
         if script_path:
             validation = load_and_validate_director_script(
-                script_path, paragraphs, chapter=number, chars=self.chars, locs=self.locs, props=self.props
+                script_path, paragraphs, chapter=number, chars=self.chars, locs=self.locs, props=self.props,
+                screenplay=screenplay,
             )
+            if screenplay is not None and not validation.ok:
+                raise RuntimeError(f"Kịch bản đạo diễn v3 không hợp lệ ({script_path}). {hint}\n"
+                                   + "\n".join(validation.errors))
             if validation.ok and validation.data is not None:
                 used_external = True
                 log(f"Dùng kịch bản đạo diễn ngoài: {script_path}", "Đạo diễn")
@@ -496,6 +502,7 @@ class Studio:
                     props=self.props,
                     tts_cfg=tts_cfg,
                     glossary=self.project.load_glossary(),
+                    screenplay=screenplay,
                 )
                 chunks = script_chunks
                 script_fp = file_fingerprint(script_path)
@@ -505,6 +512,8 @@ class Studio:
                     director.fingerprint("\n".join(paragraphs)),
                     [c["display"] for c in chunks],
                 )
+                if screenplay is not None:
+                    direct_fp = fingerprint(direct_fp, screenplay, chunks)
                 directed = directed_full[: self.max_scenes] if (self.pilot_mode and self.max_scenes) else directed_full
                 if self.pilot_mode and self.max_scenes:
                     log(f"Chế độ pilot: dùng {len(directed)}/{len(directed_full)} cảnh đầu từ kịch bản ngoài.", "Đạo diễn")
@@ -539,6 +548,13 @@ class Studio:
             )
 
         if not used_external:
+            chunks = build_chunks(
+                paragraphs,
+                max_chars=int(tts_cfg.get("max_chars", 160)),
+                merge_sentences=bool(tts_cfg.get("merge_sentences", True)),
+                pauses=tts_cfg.get("pauses_ms"),
+                glossary=self.project.load_glossary(),
+            )
             direct_fp = fingerprint(director.fingerprint("\n".join(paragraphs)), [c["display"] for c in chunks])
             full_cached = read_json(full_scenes_path)
             cached = full_cached if (self.pilot_mode and full_cached and full_cached.get("fp") == direct_fp) else read_json(scenes_path)
@@ -590,7 +606,7 @@ class Studio:
             os.remove(timeline_path)
 
         voice_resolver = None
-        if getattr(self.tts, "backend", "omnivoice") == "vieneu":
+        if audio_chunks and getattr(self.tts, "backend", "omnivoice") == "vieneu":
             presets = self.tts.list_voices()
             caster = VoiceCaster(
                 presets,
@@ -598,8 +614,9 @@ class Studio:
                 overrides=voice.get("overrides"),
                 accent_pool=str(self.cfg.get("tts", {}).get("accent_pool", "north_first")),
                 narrator_voice=voice.get("narrator"),
+                existing_only=screenplay is not None,
             )
-            if caster.mode == "per_character":
+            if caster.mode == "per_character" and screenplay is None:
                 before_voices = {cid: self.chars.get_voice(cid) for cid in self.chars.characters}
                 caster.cast_for_chunks(audio_chunks, self.chars)
                 after_voices = {cid: self.chars.get_voice(cid) for cid in self.chars.characters}
@@ -620,6 +637,15 @@ class Studio:
 
         self.free_gpu(keep="tts")
         self.audio.force = "audio" in self.force
+        silent_shots = {}
+        if screenplay is not None:
+            position = 0
+            for scene in directed:
+                for shot in scene["shots"]:
+                    if not shot["chunk_ids"]:
+                        ms = round(shot["duration_sec"] * 1000)
+                        silent_shots.setdefault(position, []).append((shot["index"], ms))
+                    position += len(shot["chunk_ids"])
         timeline = self.audio.build(
             audio_chunks,
             voice["ref_audio"],
@@ -630,6 +656,7 @@ class Studio:
             voice_resolver=voice_resolver,
             ignore_terms=ignore_terms,
             registry=self.chars,
+            silent_shots=silent_shots,
         )
         self.tts.unload()
         self.asr.unload()

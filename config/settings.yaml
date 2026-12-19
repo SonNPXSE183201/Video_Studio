@@ -53,6 +53,7 @@ ollama:
   num_ctx: 16384                # Ollama mặc định chỉ 2048-4096 token -> prompt dài bị cắt
 
 director:
+  source_mode: "verbatim"       # verbatim: nguyên văn v1/v2 | adapted: bắt buộc screenplay và đạo diễn v3
   analysis_chapters: 3          # số chương đầu dùng để nhận diện thể loại/thời đại
   analysis_sample_chars: 6000
   character_scan_chars: 9000    # cửa sổ quét Story Bible
@@ -84,7 +85,7 @@ adapt:
 # --- Giọng đọc (VieNeu-TTS v3 Turbo mặc định; OmniVoice dự phòng) ---
 tts:
   backend: "vieneu"             # "vieneu" (mặc định, Apache-2.0, 48 kHz) | "omnivoice" (dự phòng)
-  voice_mode: "single"          # "single" (mặc định: toàn bộ dùng narrator Ngọc Huyền) | "per_character" (khóa giọng từng nhân vật)
+  voice_mode: "single"          # verbatim: single | per_character. Adapted chỉ dùng giọng đã cast, còn lại dùng narrator
   narrator_voice: "Ngọc Huyền"  # luôn dùng cho narrator (và toàn bộ chương ở chế độ single); không cấp cho nhân vật khi per_character
   accent_pool: "north_first"    # "north_first" | "all_regions"
   vieneu:
