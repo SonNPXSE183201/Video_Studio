@@ -278,7 +278,9 @@ def _run_stage(project, chapter, stage, inputs, config, beats, template, retries
     already_valid = result.ok
     pack = _write_pack(project, chapter, stage, inputs, config, beats)
     with tempfile.TemporaryDirectory(prefix="adapt_attempt_", dir=pack.parent) as tmp:
-        prompt_file = Path(tmp) / "prompt.md"
+        # File thường cạnh pack (không nằm trong TemporaryDirectory): agent chạy sandbox
+        # dưới user khác không đọc được thư mục tạm quyền 0o700 do Python tạo.
+        prompt_file = pack.parent / f"Chuong_{chapter:04d}.{stage}.attempt.prompt.md"
         backup = Path(tmp) / output.name
         if already_valid:
             output.replace(backup)
