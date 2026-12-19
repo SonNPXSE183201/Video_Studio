@@ -71,6 +71,16 @@ director:
   auto_era: true                # truyện đô thị nhắc nhiều năm thuộc thập kỷ khác -> tự đổi preset chương đó
                                 # (bị tắt khi series.yaml có genre_by_chapter)
 
+adapt:
+  target_ratio: 0.5             # tỷ lệ ký tự lời đọc mục tiêu trên chương gốc
+  min_ratio: 0.35
+  max_ratio: 0.60
+  max_line_chars: 220
+  action_ratio: [0.10, 0.35]
+  max_minutes: 10
+  chars_per_sec: 14
+  agent_cmd: 'codex exec -m gpt-6.3-astra -c model_reasoning_effort="high" -s workspace-write --skip-git-repo-check "{prompt}"'
+
 # --- Giọng đọc (VieNeu-TTS v3 Turbo mặc định; OmniVoice dự phòng) ---
 tts:
   backend: "vieneu"             # "vieneu" (mặc định, Apache-2.0, 48 kHz) | "omnivoice" (dự phòng)

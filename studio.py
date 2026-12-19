@@ -7,6 +7,8 @@
   python studio.py redo   ten_du_an --ch 3 [--scene 12] --stage image
   python studio.py sync   ten_du_an <push|pull> [--chapters-folder thu_muc]
   python studio.py adapt-check ten_du_an --ch N
+  python studio.py adapt-pack ten_du_an --ch N --stage beats|screenplay
+  python studio.py adapt-batch ten_du_an --ch N [--to M] [--retries 2] [--agent-cmd "..."] [--force]
   python studio.py director-pack  ten_du_an --ch N
   python studio.py director-check ten_du_an --ch N [--file duong_dan]
   python studio.py director-state ten_du_an --ch N [--file duong_dan]
@@ -315,6 +317,38 @@ def cmd_adapt_check(cfg, args) -> None:
     sys.exit(0 if result.ok else 1)
 
 
+def cmd_adapt_pack(cfg, args) -> None:
+    from core.adaptation_pack import build_adapt_pack
+
+    project = open_project(cfg, args.name)
+    try:
+        path = build_adapt_pack(project, args.ch, args.stage, cfg=cfg)
+    except (OSError, UnicodeError, ValueError) as exc:
+        sys.exit(str(exc))
+    print(f"[OK] Đã tạo prompt chuyển thể {path}")
+
+
+def cmd_adapt_batch(cfg, args) -> None:
+    from core.adaptation_pack import run_adapt_batch
+
+    project = open_project(cfg, args.name)
+    end = args.ch if args.to is None else args.to
+    if end < args.ch:
+        sys.exit("--to phải lớn hơn hoặc bằng --ch.")
+    try:
+        summary = run_adapt_batch(
+            project, range(args.ch, end + 1), args.agent_cmd, args.retries, cfg=cfg, force=args.force,
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        sys.exit(str(exc))
+    print(
+        f"[Batch] Thành công {len(summary['succeeded'])} | Bỏ qua {len(summary['skipped'])} | "
+        f"Lỗi {len(summary['failed'])}"
+    )
+    print(f"[Batch] Log JSONL {summary['log_path']}")
+    sys.exit(0 if summary["ok"] else 1)
+
+
 def cmd_director_check(cfg, args) -> None:
     from core.character_registry import CharacterRegistry
     from core.director_script import (
@@ -579,6 +613,21 @@ def main() -> None:
     p.add_argument("name")
     p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
     p.set_defaults(func=cmd_adapt_check)
+
+    p = sub.add_parser("adapt-pack", help="Tạo prompt chuyển thể cho một tầng của chương")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Số thứ tự chương")
+    p.add_argument("--stage", choices=["beats", "screenplay"], required=True)
+    p.set_defaults(func=cmd_adapt_pack)
+
+    p = sub.add_parser("adapt-batch", help="Chạy agent ngoài để viết beats rồi screenplay")
+    p.add_argument("name")
+    p.add_argument("--ch", type=int, required=True, help="Chương bắt đầu")
+    p.add_argument("--to", type=int, help="Chương cuối, tính cả chương này")
+    p.add_argument("--retries", type=int, default=2, help="Số lần thử lại sau lần chạy đầu của mỗi tầng")
+    p.add_argument("--agent-cmd", help="Ghi đè adapt.agent_cmd trong settings.yaml")
+    p.add_argument("--force", action="store_true", help="Chạy lại cả tầng đã hợp lệ")
+    p.set_defaults(func=cmd_adapt_batch)
 
     p = sub.add_parser("director-pack", help="Xuất prompt pack (Bible + chương + schema) cho LLM đạo diễn ngoài")
     p.add_argument("name")

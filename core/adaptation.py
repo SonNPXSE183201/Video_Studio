@@ -14,6 +14,17 @@ from core.project import Project
 
 
 BEAT_TYPES = ("setup", "conflict", "reveal", "action", "emotion", "system", "transition")
+SCREENPLAY_DEFAULTS = {
+    "min_ratio": 0.35,
+    "max_ratio": 0.60,
+    "max_line_chars": 220,
+    "action_ratio": (0.10, 0.35),
+    "max_minutes": 10,
+    "chars_per_sec": 14,
+}
+IMPORTANT_BEAT_MIN = 4
+MAX_SOURCE_BACKTRACK = 2
+ACTION_DURATION_RANGE = (1.5, 8)
 
 
 @dataclass
@@ -127,8 +138,9 @@ def _check_action(line, label, errors) -> float:
     if not _text(line.get("visual_vi")):
         errors.append(f"{label} cần mô tả hành động trong visual_vi.")
     seconds = line.get("duration_sec")
-    if type(seconds) not in (int, float) or not 1.5 <= seconds <= 8:
-        errors.append(f"{label} cần duration_sec từ 1.5 đến 8 giây.")
+    minimum, maximum = ACTION_DURATION_RANGE
+    if type(seconds) not in (int, float) or not minimum <= seconds <= maximum:
+        errors.append(f"{label} cần duration_sec từ {minimum} đến {maximum} giây.")
         return 0
     return seconds
 
@@ -160,12 +172,13 @@ def validate_screenplay(sp, beats, paragraphs, bible_char_ids, cfg=None) -> Adap
         cfg = cfg.get("adapt", cfg)
     if not isinstance(cfg, dict):
         return AdaptResult(False, ["Hãy đặt các ngưỡng adapt trong một đối tượng cấu hình."])
-    min_ratio = cfg.get("min_ratio", 0.35)
-    max_ratio = cfg.get("max_ratio", 0.60)
-    max_chars = cfg.get("max_line_chars", 220)
-    action_range = cfg.get("action_ratio", (0.10, 0.35))
-    max_minutes = cfg.get("max_minutes", 10)
-    speed = cfg.get("chars_per_sec", 14)
+    config = {**SCREENPLAY_DEFAULTS, **cfg}
+    min_ratio = config["min_ratio"]
+    max_ratio = config["max_ratio"]
+    max_chars = config["max_line_chars"]
+    action_range = config["action_ratio"]
+    max_minutes = config["max_minutes"]
+    speed = config["chars_per_sec"]
     if not isinstance(action_range, (tuple, list)) or len(action_range) != 2:
         return AdaptResult(False, ["Hãy đặt action_ratio thành cặp tỷ lệ [tối thiểu, tối đa]."])
     thresholds = (
@@ -191,7 +204,7 @@ def validate_screenplay(sp, beats, paragraphs, bible_char_ids, cfg=None) -> Adap
     important = {}
     for _, beat in _objects(beat_list, "beats", errors, allow_empty=True):
         priority = beat.get("importance")
-        if type(priority) is int and priority >= 4:
+        if type(priority) is int and priority >= IMPORTANT_BEAT_MIN:
             bid = beat.get("id")
             if _text(bid) and isinstance(beat.get("pids"), list):
                 important[bid] = [pid for pid in beat["pids"] if _text(pid)]
@@ -210,10 +223,11 @@ def validate_screenplay(sp, beats, paragraphs, bible_char_ids, cfg=None) -> Adap
             if refs:
                 referenced.update(refs)
                 first = refs[0]
-                if (previous_pid is not None and positions[previous_pid] - positions[first] > 2
+                if (previous_pid is not None
+                        and positions[previous_pid] - positions[first] > MAX_SOURCE_BACKTRACK
                         and line.get("flashback") is not True):
                     errors.append(
-                        f"{label} có source_refs lùi từ {previous_pid} về {first} quá 2 đoạn. "
+                        f"{label} có source_refs lùi từ {previous_pid} về {first} quá {MAX_SOURCE_BACKTRACK} đoạn. "
                         "Hãy sắp lại dòng hoặc đặt flashback=true nếu đây là hồi tưởng."
                     )
                 previous_pid = first
@@ -269,6 +283,24 @@ def validate_screenplay(sp, beats, paragraphs, bible_char_ids, cfg=None) -> Adap
     return AdaptResult(not errors, errors, stats=stats)
 
 
+def adapt_output_path(project: Project, chapter: int, stage: str) -> Path:
+    return Path(project.root) / "adapt" / f"Chuong_{chapter:04d}.{stage}.json"
+
+
+def read_adapt_output(path: Path, chapter: int) -> tuple[Any, Optional[str]]:
+    """Đọc kết quả của một tầng và trả lỗi tệp hoặc sai số chương nếu có."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        return None, f"Hãy sửa cú pháp JSON trong {path} ở dòng {exc.lineno}, cột {exc.colno}."
+    except (OSError, UnicodeError) as exc:
+        return None, f"Không đọc được {path}. Hãy kiểm tra tệp UTF-8 ({exc})."
+    if isinstance(data, dict) and "chapter" in data:
+        if type(data["chapter"]) is not int or data["chapter"] != chapter:
+            return data, f"Hãy kiểm tra lại {path.name} và đặt chapter đúng bằng {chapter}."
+    return data, None
+
+
 def load_and_validate_adaptation(project: Project, chapter: int, cfg: Optional[dict] = None) -> AdaptResult:
     """Đọc hai tệp chuyển thể, luôn lấy văn bản đối chiếu từ tệp chương của dự án."""
     chapter_path = project.chapter_file(chapter)
@@ -283,19 +315,11 @@ def load_and_validate_adaptation(project: Project, chapter: int, cfg: Optional[d
     stats = {"chapter": chapter, "paragraphs": len(paragraphs)}
     files = {}
     for kind in ("beats", "screenplay"):
-        path = Path(project.root) / "adapt" / f"Chuong_{chapter:04d}.{kind}.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-        except json.JSONDecodeError as exc:
-            errors.append(f"Hãy sửa cú pháp JSON trong {path} ở dòng {exc.lineno}, cột {exc.colno}.")
-            continue
-        except (OSError, UnicodeError) as exc:
-            errors.append(f"Không đọc được {path}. Hãy kiểm tra tệp UTF-8 ({exc}).")
-            continue
-        if isinstance(data, dict) and "chapter" in data:
-            if type(data["chapter"]) is not int or data["chapter"] != chapter:
-                errors.append(f"Hãy kiểm tra lại {path.name} và đặt chapter đúng bằng {chapter}.")
-        files[kind] = data
+        data, error = read_adapt_output(adapt_output_path(project, chapter, kind), chapter)
+        if error:
+            errors.append(error)
+        if not error or data is not None:
+            files[kind] = data
 
     chars = set(CharacterRegistry(project.characters_path).characters)
     if "beats" in files:
