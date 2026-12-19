@@ -156,7 +156,11 @@ class AdaptationTests(unittest.TestCase):
                 line["text_vi"] = "Lời biên tập."
                 self.assert_error(self.screenplay(), line["id"], "nguyên văn")
                 line["verbatim"] = False
-                self.assertTrue(self.screenplay().ok)
+                if line["kind"] == "system_voice":
+                    # Lời hệ thống 【】 luôn bắt buộc nguyên văn.
+                    self.assert_error(self.screenplay(), line["id"], "verbatim=true")
+                else:
+                    self.assertTrue(self.screenplay().ok)
                 line.update(old)
         self.lines[2].update(text_vi="Bắt   đầu nhé!", source_refs=["p002", "p003"])
         self.assertTrue(self.screenplay().ok)

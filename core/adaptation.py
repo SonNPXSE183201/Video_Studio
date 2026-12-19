@@ -154,6 +154,10 @@ def _check_speech(line, refs, sources, limit, label, errors) -> int:
     size = len(value.strip())
     if line["kind"] == "narration" and size > limit:
         errors.append(f"{label} có {size} ký tự. Hãy tách lời dẫn thành các dòng tối đa {limit} ký tự.")
+    if line["kind"] == "system_voice" and line.get("verbatim") is not True:
+        errors.append(
+            f"{label} là lời hệ thống. Hãy đặt verbatim=true và chép nguyên văn (kể cả dấu 【】) từ đoạn gốc."
+        )
     if line["kind"] in ("dialogue", "system_voice") and line.get("verbatim") is True:
         if refs and not _matches(value, refs, sources):
             errors.append(
