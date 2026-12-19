@@ -53,6 +53,12 @@ def open_project(cfg, name: str) -> Project:
     if not project.exists():
         existing = sorted(os.listdir(projects_dir(cfg))) if os.path.isdir(projects_dir(cfg)) else []
         sys.exit(f"Chưa có dự án '{project.slug}'. Tạo bằng: python studio.py new \"{name}\"\nDự án hiện có: {', '.join(existing) or '(trống)'}")
+    # series.yaml có thể chọn chế độ riêng cho bộ truyện: `source_mode: adapted` (ghi đè director.source_mode).
+    mode = str((read_yaml(project.series_path, {}) or {}).get("source_mode") or "").strip().lower()
+    if mode:
+        if mode not in ("verbatim", "adapted"):
+            sys.exit(f"source_mode trong {project.series_path} phải là verbatim hoặc adapted (đang là '{mode}').")
+        cfg.setdefault("director", {})["source_mode"] = mode
     return project
 
 
